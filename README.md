@@ -57,3 +57,21 @@ echo "<package>" >> requirements.txt
 ```
 
 Teammates pick up changes by re-running `pip install -r requirements.txt`.
+
+## Outline of Steps:
+1) Decide on which regular models we should use <- The simple ones we went over in class seem like good options 
+    * K-Nearest Neighbor
+    * Support Vector Machines
+    * Decision Trees
+    * Naïve Bayes
+
+2) Preprocess Data
+
+3) Build the Chosen models
+
+4) Build CNN Deep learning model  
+
+5) Compare the output of all models, how well do they classify data
+
+
+

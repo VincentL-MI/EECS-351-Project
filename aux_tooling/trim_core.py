@@ -1,0 +1,856 @@
+"""Non-GUI logic for the CSV trim tool: config, recordings, sensor loading, export.
+
+Kept separate from the GUI so it can be imported from notebooks or tested on its own.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+TOOL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOL_DIR.parent
+CONFIG_PATH = TOOL_DIR / "trim_tool_config.json"
+
+DEFAULT_CONFIG = {
+    "raw_data_dir": "data_raw_ours",
+    "output_dir": "data_formatted",
+    "exercises_file": "aux_tooling/exercises.json",
+    "export_sensor": "WristMotion",
+    "sample_rate_hz": 100,
+    "max_gap_s": 0.1,
+    "filename_template": "{date}_{code}{weight}{set}_R{reps}-{start}",
+    "unknown_reps_token": "UNK",
+    "public_data_dir": "data_raw_public",
+}
+
+# Column layout of the CSVs in data_raw_public. Exports follow it exactly.
+WRIST_FIELDS = [
+    "rotationRateX", "rotationRateY", "rotationRateZ",
+    "gravityX", "gravityY", "gravityZ",
+    "accelerationX", "accelerationY", "accelerationZ",
+    "quaternionW", "quaternionX", "quaternionY", "quaternionZ",
+]
+OUTPUT_HEADER = (
+    ["secondsElapsed"]
+    + ["wristMotion_" + f for f in WRIST_FIELDS]
+    + ["weight", "set", "reps", "activity", "activityEncoded"]
+)
+
+def is_watch_sensor(stem: str) -> bool:
+    """SensorLogger names Apple Watch streams WristMotion, Watch*, and HeartRate; everything
+    else (Accelerometer, Gyroscope, Gravity, Orientation, Magnetometer, ...) is the phone.
+    The public dataset is watch-only, so only watch streams may ever be exported."""
+    s = stem.lower()
+    return s == "wristmotion" or s.startswith("watch") or s == "heartrate"
+
+
+# Files in a recording folder that are not plottable sensor streams.
+NON_SENSOR_FILES = {"Metadata", "Manifest", "Annotation"}
+
+_DATETIME_SUFFIX = re.compile(r"-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})$")
+
+
+# --------------------------------------------------------------------------- config
+def resolve_path(p: str) -> Path:
+    path = Path(p).expanduser()
+    return path if path.is_absolute() else (REPO_ROOT / path)
+
+
+def to_config_path(path: Path) -> str:
+    """Store paths inside the repo as relative (portable across machines)."""
+    path = Path(path).resolve()
+    try:
+        return path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            cfg.update(json.load(fh))
+    else:
+        save_config(cfg)
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+
+
+# ------------------------------------------------------------------------ exercises
+@dataclass
+class Exercise:
+    name: str
+    code: str
+    encoded: int
+    aliases: List[str] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.code})"
+
+
+def load_exercises(cfg: dict) -> List[Exercise]:
+    with open(resolve_path(cfg["exercises_file"]), encoding="utf-8") as fh:
+        data = json.load(fh)
+    items = data["exercises"] if isinstance(data, dict) else data
+    return [
+        Exercise(e["name"], e["code"], int(e.get("encoded", -1)), list(e.get("aliases", [])))
+        for e in items
+    ]
+
+
+# ----------------------------------------------------------------------- recordings
+@dataclass
+class Recording:
+    path: Path
+    metadata: Dict[str, str]
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    @property
+    def start_time(self) -> Optional[datetime]:
+        """Local wall-clock time the recording started (seconds_elapsed == 0)."""
+        text = self.metadata.get("recording time")
+        if not text:
+            m = _DATETIME_SUFFIX.search(self.name)
+            text = m.group(1) if m else None
+        if not text:
+            return None
+        try:
+            return datetime.strptime(text, "%Y-%m-%d_%H-%M-%S")
+        except ValueError:
+            return None
+
+    @property
+    def device(self) -> str:
+        return self.metadata.get("device name", "")
+
+    def _csv_files(self) -> List[Path]:
+        return [f for f in self.path.iterdir()
+                if f.is_file() and f.suffix.lower() == ".csv" and not f.name.startswith(".")]
+
+    def export_source(self, sensor: str) -> Optional[Path]:
+        """The CSV exports are built from (matched case-insensitively), or None if it's
+        missing or has no data rows."""
+        for f in self._csv_files():
+            if f.stem.lower() == sensor.lower() and has_data_rows(f):
+                return f
+        return None
+
+    def sensor_files(self, first: str = "WristMotion") -> List[Path]:
+        """Every CSV in the folder with at least one data row (whatever sensors the
+        recording happens to have), the export sensor first, then alphabetical."""
+        skip = {n.lower() for n in NON_SENSOR_FILES}
+        files = [f for f in self._csv_files()
+                 if f.stem.lower() not in skip and has_data_rows(f)]
+        return sorted(files, key=lambda f: (f.stem.lower() != first.lower(), f.stem.lower()))
+
+    def guess_labels(self, exercises: List[Exercise]) -> Dict[str, object]:
+        """Best-effort guess of exercise/reps/set from the folder name, e.g.
+        'MM-PULL_x5-2026-...' -> APULL, 5 reps; 'KL-SBLP-Set1-...' -> SBLP, set 1."""
+        stem = _DATETIME_SUFFIX.sub("", self.name)
+        out: Dict[str, object] = {}
+        m = re.search(r"x(\d+)(?=$|[-_\s])", stem, re.I)
+        if m:
+            out["reps"] = int(m.group(1))
+        m = re.search(r"set[\s_-]*(\d+)", stem, re.I)
+        if m:
+            out["set"] = int(m.group(1))
+        lookup = {}
+        for ex in exercises:
+            for token in [ex.code, *ex.aliases, ex.name.replace(" ", "")]:
+                lookup[token.upper()] = ex
+        for token in re.split(r"[-_\s]+", stem):
+            token = re.sub(r"x\d+$", "", token, flags=re.I).upper()
+            if token in lookup:
+                out["exercise"] = lookup[token]
+                break
+        return out
+
+
+def split_recording_name(rec: Recording) -> Tuple[str, str]:
+    """('MM-SQUAT_x6', '16 Nov 2026 · 12:44:23') for display."""
+    title = _DATETIME_SUFFIX.sub("", rec.name) or rec.name
+    st = rec.start_time
+    return title, (st.strftime("%d %b %Y · %H:%M:%S") if st else "")
+
+
+def has_data_rows(path: Path) -> bool:
+    """True if the CSV has a header plus at least one non-blank row."""
+    try:
+        if path.stat().st_size == 0:
+            return False
+        with open(path, newline="", encoding="utf-8-sig", errors="replace") as fh:
+            lines = 0
+            for line in fh:
+                if line.strip():
+                    lines += 1
+                    if lines >= 2:
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def read_metadata(folder: Path) -> Dict[str, str]:
+    meta = folder / "Metadata.csv"
+    if not meta.exists() or meta.stat().st_size == 0:
+        return {}
+    with open(meta, newline="", encoding="utf-8-sig", errors="replace") as fh:
+        rows = list(csv.reader(fh))
+    if len(rows) < 2:
+        return {}
+    return {k.strip(): v.strip() for k, v in zip(rows[0], rows[1])}
+
+
+def list_recordings(raw_dir: Path) -> List[Recording]:
+    if not raw_dir.is_dir():
+        return []
+    return [
+        Recording(d, read_metadata(d))
+        for d in sorted(raw_dir.iterdir(), key=lambda p: p.name.lower())
+        if d.is_dir() and not d.name.startswith(".")
+    ]
+
+
+# -------------------------------------------------------------------------- sensors
+@dataclass
+class SensorData:
+    path: Path
+    t: np.ndarray                  # seconds_elapsed, sorted, unique
+    columns: List[str]             # value column names (excludes time columns)
+    values: np.ndarray             # shape (len(t), len(columns))
+
+    def column(self, name: str) -> np.ndarray:
+        return self.values[:, self.columns.index(name)]
+
+
+def _parse_tolerant(path: Path, ncols: int) -> np.ndarray:
+    """Slow but forgiving CSV parse: text cells become NaN, short rows are padded,
+    long rows truncated."""
+    rows = []
+    with open(path, newline="", encoding="utf-8-sig", errors="replace") as fh:
+        reader = csv.reader(fh)
+        next(reader, None)
+        for row in reader:
+            if not row or not any(c.strip() for c in row):
+                continue
+            vals = []
+            for cell in row[:ncols]:
+                try:
+                    vals.append(float(cell))
+                except ValueError:
+                    vals.append(np.nan)
+            vals.extend([np.nan] * (ncols - len(vals)))
+            rows.append(vals)
+    return np.array(rows, dtype=float).reshape(-1, ncols)
+
+
+def _parse_filled(path: Path, ncols: int) -> np.ndarray:
+    """Fast path for CSVs with empty cells and/or text columns (e.g. the public files):
+    fill empty cells with 'nan', skip columns that hold text, then use numpy's C parser.
+    Raises ValueError for ragged files (the tolerant parser handles those)."""
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        fh.readline()
+        body = fh.read()
+    sample = [ln.split(",") for ln in body.splitlines()[:300] if ln.strip()]
+    if not sample or any(len(r) != ncols for r in sample):
+        raise ValueError("ragged rows")
+
+    def numeric(j: int) -> bool:
+        for r in sample:
+            cell = r[j].strip()
+            if cell:
+                try:
+                    float(cell)
+                except ValueError:
+                    return False
+        return True
+
+    cols = [j for j in range(ncols) if numeric(j)]
+    body = re.sub(r"(?<=,)(?=,|\r|\n|$)", "nan", body)        # empty cells mid/end of row
+    body = re.sub(r"^(?=,)", "nan", body, flags=re.M)             # empty first cell
+    vals = np.loadtxt(io.StringIO(body), delimiter=",", usecols=cols, ndmin=2, dtype=float)
+    data = np.full((vals.shape[0], ncols), np.nan)
+    data[:, cols] = vals
+    return data
+
+
+def _epoch_ns(folder: Path) -> Optional[float]:
+    try:
+        return float(read_metadata(folder)["recording epoch time"]) * 1e6
+    except (KeyError, ValueError):
+        return None
+
+
+def load_sensor(path: Path) -> SensorData:
+    """Load any SensorLogger-style CSV. Time comes from 'seconds_elapsed', or failing
+    that from a 'time' column (relative to the recording epoch in Metadata.csv so it
+    lines up with the other sensors). Every other column that holds numbers is kept."""
+    with open(path, newline="", encoding="utf-8-sig", errors="replace") as fh:
+        header = next(csv.reader(fh), None)
+    if not header:
+        raise ValueError(f"{path.name} is empty")
+    header = [h.strip() for h in header]
+    # Normalise names so 'seconds_elapsed' and 'secondsElapsed' are both recognised.
+    lower = [re.sub(r"[^a-z0-9]", "", h.lower()) for h in header]
+    lower = ["seconds_elapsed" if h == "secondselapsed" else h for h in lower]
+    try:
+        data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2, dtype=float)
+        if data.shape[1] != len(header):
+            raise ValueError("column count mismatch")
+    except ValueError:
+        try:
+            data = _parse_filled(path, len(header))
+        except ValueError:
+            data = _parse_tolerant(path, len(header))
+    if data.size == 0:
+        raise ValueError(f"{path.name} has no data rows")
+
+    if "seconds_elapsed" in lower:
+        t = data[:, lower.index("seconds_elapsed")]
+    elif "time" in lower:
+        raw = data[:, lower.index("time")]
+        finite = raw[np.isfinite(raw)]
+        if finite.size == 0:
+            raise ValueError(f"{path.name}: the 'time' column has no numbers")
+        mag = np.nanmax(np.abs(finite))
+        scale = 1e9 if mag > 1e17 else 1e6 if mag > 1e14 else 1e3 if mag > 1e11 else 1.0
+        epoch = _epoch_ns(path.parent) if scale == 1e9 else None
+        base = epoch if epoch is not None else float(np.nanmin(finite))
+        t = (raw - base) / scale
+    else:
+        raise ValueError(f"{path.name} has no 'seconds_elapsed' or 'time' column")
+
+    keep = [i for i, h in enumerate(lower)
+            if h not in ("time", "seconds_elapsed") and np.isfinite(data[:, i]).any()]
+    ok = np.isfinite(t)
+    t, vals = t[ok], data[ok][:, keep]
+    if t.size == 0:
+        raise ValueError(f"{path.name} has no rows with a valid time")
+    order = np.argsort(t, kind="stable")
+    t, uniq = np.unique(t[order], return_index=True)
+    return SensorData(path, t, [header[i] for i in keep], vals[order][uniq])
+
+
+def group_columns(columns: List[str]) -> List[Tuple[str, List[str]]]:
+    """Group axis components so each group gets one plot:
+    rotationRateX/Y/Z -> 'rotationRate'; qx/qw -> 'quaternion'; x/y/z -> 'x / y / z';
+    anything else (pitch, roll, yaw, bpm) shares one group."""
+    groups: Dict[str, List[str]] = {}
+    for c in columns:
+        m = re.match(r"^(.+[a-z])([XYZW])$", c) or re.match(r"^(.+?)[_\-\s]([xyzwXYZW])$", c)
+        if m:
+            key = m.group(1)
+        elif re.match(r"^q[xyzw]$", c):
+            key = "quaternion"
+        elif c in ("x", "y", "z", "w"):
+            key = "x / y / z"
+        else:
+            key = ""
+        groups.setdefault(key, []).append(c)
+    out = []
+    for key, cols in groups.items():
+        if key == "":
+            key = " / ".join(cols)
+        out.append((key, cols))
+    return out
+
+
+# --------------------------------------------------------------------------- export
+@dataclass
+class ExportRequest:
+    recording: Recording
+    exercise: Exercise
+    start_s: float
+    end_s: float
+    reps: Optional[int]            # None = unknown
+    set_no: Optional[int] = None
+    weight: Optional[float] = None
+
+
+def _num_token(x: float) -> str:
+    """61 -> '61', 7.5 -> '7_5' (matches data_raw_public naming)."""
+    s = f"{x:g}"
+    return s.replace(".", "_")
+
+
+def build_filename(req: ExportRequest, cfg: dict) -> str:
+    template = cfg["filename_template"]
+    rec_start = req.recording.start_time
+    seg_start = rec_start + timedelta(seconds=req.start_s) if rec_start else None
+    fields = {
+        "date": rec_start.strftime("%d%m%y") if rec_start else "000000",
+        "code": req.exercise.code,
+        "reps": str(req.reps) if req.reps is not None else cfg.get("unknown_reps_token", "UNK"),
+        "weight": f"_W{_num_token(req.weight)}" if req.weight is not None else "",
+        "set": f"_S{req.set_no}" if req.set_no is not None else "",
+        "start": seg_start.strftime("%Y-%m-%d_%H-%M-%S") if seg_start else "unknown",
+        "recording": req.recording.name,
+    }
+    name = template.format(**fields)
+    name = re.sub(r'[\\/:*?"<>|]+', "_", name)  # keep it valid on Windows too
+    return name if name.lower().endswith(".csv") else name + ".csv"
+
+
+def _norm_field(name: str) -> str:
+    n = re.sub(r"[^a-z0-9]", "", name.lower())
+    return n[len("wristmotion"):] if n.startswith("wristmotion") and len(n) > 11 else n
+
+
+def match_export_fields(columns: List[str]) -> Dict[str, Optional[str]]:
+    """Map each output field to the source column holding it, ignoring column order,
+    extra columns, case, underscores and a 'wristMotion_' prefix. None = not present."""
+    lookup: Dict[str, str] = {}
+    for c in columns:
+        lookup.setdefault(_norm_field(c), c)
+    return {f: lookup.get(_norm_field(f)) for f in WRIST_FIELDS}
+
+
+def export_matrix(wrist: SensorData) -> Tuple[SensorData, List[str]]:
+    """The 13 output fields as a SensorData (absent fields are all-NaN columns),
+    plus the list of absent fields."""
+    mapping = match_export_fields(wrist.columns)
+    nan = np.full(len(wrist.t), np.nan)
+    cols = [wrist.column(c) if c is not None else nan for c in mapping.values()]
+    missing = [f for f, c in mapping.items() if c is None]
+    return SensorData(wrist.path, wrist.t, list(WRIST_FIELDS), np.column_stack(cols)), missing
+
+
+def resample(src: SensorData, start_s: float, end_s: float, hz: float,
+             max_gap_s: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Linearly interpolate src onto a uniform grid starting at start_s.
+    Returns (grid relative to start_s, values). Samples outside the recorded
+    span, or inside a gap longer than max_gap_s, are NaN."""
+    step = 1.0 / hz
+    n = int(np.floor((end_s - start_s) / step + 1e-9)) + 1
+    rel = np.round(np.arange(n) * step, 6)
+    abs_t = start_s + rel
+    t = src.t
+    out = np.full((n, src.values.shape[1]), np.nan)
+    if len(t) < 2:
+        return rel, out
+    for j in range(src.values.shape[1]):
+        col = src.values[:, j]
+        ok = ~np.isnan(col)
+        if ok.sum() >= 2:
+            out[:, j] = np.interp(abs_t, t[ok], col[ok], left=np.nan, right=np.nan)
+    idx = np.clip(np.searchsorted(t, abs_t), 1, len(t) - 1)
+    gap = (t[idx] - t[idx - 1]) > max_gap_s
+    out[gap] = np.nan
+    return rel, out
+
+
+def build_export_rows(req: ExportRequest, wrist: SensorData, cfg: dict) -> List[List[str]]:
+    if not is_watch_sensor(wrist.path.stem):
+        raise ValueError(f"{wrist.path.name} is phone data; only watch data can be exported")
+    sub, missing = export_matrix(wrist)
+    if len(missing) == len(WRIST_FIELDS):
+        raise ValueError(f"{wrist.path.name} has none of the data-stream columns")
+    rel, vals = resample(sub, req.start_s, req.end_s,
+                         float(cfg["sample_rate_hz"]), float(cfg["max_gap_s"]))
+    # Linear interpolation denormalises quaternions slightly; renormalise (only
+    # possible when all four components are present).
+    if not any(f.startswith("quaternion") for f in missing):
+        q = vals[:, 9:13]
+        norm = np.linalg.norm(q, axis=1, keepdims=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            vals[:, 9:13] = q / norm
+    vals = np.round(vals, 6)
+
+    tail = [
+        "" if req.weight is None else repr(float(req.weight)),
+        "" if req.set_no is None else repr(float(req.set_no)),
+        "" if req.reps is None else repr(float(req.reps)),
+        req.exercise.code,
+        str(req.exercise.encoded),
+    ]
+    rows = []
+    for t, row in zip(rel, vals):
+        rows.append([repr(round(float(t), 2))]
+                    + ["" if np.isnan(v) else repr(float(v)) for v in row]
+                    + tail)
+    return rows
+
+
+def export_csv(req: ExportRequest, wrist: SensorData, cfg: dict, out_path: Path) -> int:
+    if req.end_s <= req.start_s:
+        raise ValueError("Trim end must be after trim start")
+    rows = build_export_rows(req, wrist, cfg)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a temp file then swap it in, so a failed save never leaves a half file
+    # (and an overwritten file is only replaced once the new one is complete).
+    tmp = out_path.with_name("." + out_path.name + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        # data_raw_public uses Windows line endings (CRLF); match it exactly.
+        w = csv.writer(fh, lineterminator="\r\n")
+        w.writerow(OUTPUT_HEADER)
+        w.writerows(rows)
+    os.replace(tmp, out_path)
+    return len(rows)
+
+
+# ------------------------------------------------------------------- format check
+def blank_sensor_cells(wrist: SensorData, start_s: float, end_s: float,
+                       cfg: dict) -> Tuple[int, int, Dict[str, int], List[str]]:
+    """Exactly which data-stream cells the export would leave empty.
+    Returns (rows with any empty cell in a field the source has, total rows,
+    {column: empty count} for those fields, fields the source doesn't have at all)."""
+    sub, missing = export_matrix(wrist)
+    _, vals = resample(sub, start_s, end_s, float(cfg["sample_rate_hz"]),
+                       float(cfg["max_gap_s"]))
+    present = [i for i, f in enumerate(WRIST_FIELDS) if f not in missing]
+    empty = np.isnan(vals[:, present])
+    per_col = {"wristMotion_" + WRIST_FIELDS[i]: int(n)
+               for i, n in zip(present, empty.sum(axis=0)) if n}
+    rows = int(np.count_nonzero(empty.any(axis=1))) if present else 0
+    return rows, len(vals), per_col, missing
+
+
+def format_issues(req: ExportRequest, wrist: Optional[SensorData],
+                  cfg: dict) -> List[Tuple[str, str]]:
+    """Problems with the data-stream (wristMotion_*) columns of the CSV that would be saved.
+    Returns (level, message): 'error' = can't save, 'warn' = some sensor cells would be empty.
+    Only the 13 output fields matter: other columns/sensors in the recording are ignored,
+    and empty weight/set/reps cells are allowed."""
+    if wrist is None or req.end_s <= req.start_s:
+        return []
+    if not is_watch_sensor(wrist.path.stem):
+        return [("error", f"{wrist.path.name} is phone data. The public dataset is watch-only, "
+                 "so set export_sensor in trim_tool_config.json to a watch stream "
+                 "(WristMotion).")]
+    rows, total, per_col, missing = blank_sensor_cells(wrist, req.start_s, req.end_s, cfg)
+    if len(missing) == len(WRIST_FIELDS):
+        return [("error", f"{wrist.path.name} has none of the {len(WRIST_FIELDS)} "
+                 "data-stream columns, so there's nothing to export.")]
+    issues: List[Tuple[str, str]] = []
+    if missing:
+        names = ", ".join("wristMotion_" + f for f in missing)
+        issues.append(("warn", f"{wrist.path.name} has no {names} column"
+                       f"{'s' if len(missing) > 1 else ''}, so "
+                       f"{'they' if len(missing) > 1 else 'it'} will be empty on every row."))
+    if rows:
+        n_present = len(WRIST_FIELDS) - len(missing)
+        if len(per_col) == n_present and len(set(per_col.values())) == 1:
+            where = "all data-stream columns" if not missing else "the other data-stream columns"
+        else:
+            where = ", ".join(f"{c} ({n:,})" for c, n in per_col.items())
+        share = "<0.1%" if rows / total < 0.001 else f"{rows / total:.1%}"
+        issues.append(("warn", f"{rows:,} of {total:,} rows ({share}) will have empty "
+                       f"sensor values in {where}: the trim covers time with no watch data or "
+                       f"a gap longer than {cfg['max_gap_s']} s."))
+    return issues
+
+
+# ------------------------------------------------------------- saved-file tracking
+# Which recording a CSV in the output folder came from is read back from its title,
+# so the "saved" state survives restarts and follows files added/removed by hand.
+_TEMPLATE_PATTERNS = {
+    "date": r"(?P<date>\d{6})",
+    "code": r"(?P<code>[A-Za-z0-9]+?)",
+    "weight": r"(?:_W\d+(?:_\d+)?)?",
+    "set": r"(?:_S\d+)?",
+    "reps": r"(?P<reps>[A-Za-z0-9]+?)",
+    "start": r"(?P<start>\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})",
+    "recording": r"(?P<recording>.+?)",
+}
+
+
+def title_pattern(cfg: dict) -> "re.Pattern[str]":
+    """Regex that matches file names produced by cfg['filename_template']."""
+    parts = re.split(r"(\{[a-z]+\})", cfg["filename_template"])
+    regex, seen = "", set()
+    for part in parts:
+        m = re.fullmatch(r"\{([a-z]+)\}", part)
+        if m and m.group(1) in _TEMPLATE_PATTERNS:
+            key = m.group(1)
+            pat = _TEMPLATE_PATTERNS[key]
+            if key in seen:  # a field used twice: only the first gets a named group
+                pat = re.sub(r"\?P<[a-z]+>", "", pat)
+            seen.add(key)
+            regex += pat
+        else:
+            regex += re.escape(part)
+    return re.compile("^" + regex + r"(?:\.csv)?$", re.I)
+
+
+@dataclass
+class SavedFile:
+    path: Path
+    code: Optional[str]
+    start: Optional[datetime]
+    recording: Optional[str]
+
+
+def scan_saved(out_dir: Path, cfg: dict) -> List[SavedFile]:
+    """CSV files in the output folder whose names follow the filename template."""
+    if not out_dir.is_dir():
+        return []
+    pat = title_pattern(cfg)
+    found = []
+    for f in sorted(out_dir.iterdir()):
+        if not f.is_file() or f.suffix.lower() != ".csv" or f.name.startswith("."):
+            continue
+        m = pat.match(f.name)
+        if not m:
+            continue
+        g = m.groupdict()
+        start = None
+        if g.get("start"):
+            try:
+                start = datetime.strptime(g["start"], "%Y-%m-%d_%H-%M-%S")
+            except ValueError:
+                pass
+        found.append(SavedFile(f, g.get("code"), start, g.get("recording")))
+    return found
+
+
+def recording_span(rec: Recording, sensor: str) -> Optional[Tuple[datetime, datetime]]:
+    """Wall-clock (start, end) of a recording's export stream. Reads only the header and
+    the last line of the CSV, so it's cheap to do for every recording."""
+    start = rec.start_time
+    src = rec.export_source(sensor)
+    if start is None or src is None:
+        return None
+    try:
+        with open(src, newline="", encoding="utf-8-sig", errors="replace") as fh:
+            header = [h.strip().lower() for h in next(csv.reader(fh))]
+        with open(src, "rb") as fh:
+            fh.seek(max(0, src.stat().st_size - 8192))
+            lines = [ln for ln in fh.read().decode("utf-8", "replace").splitlines() if ln.strip()]
+        last = next(csv.reader([lines[-1]]))
+        if "seconds_elapsed" in header:
+            end_s = float(last[header.index("seconds_elapsed")])
+        else:
+            end_s = float(load_sensor(src).t[-1])
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return start, start + timedelta(seconds=end_s)
+
+
+def assign_saved(files: List[SavedFile], recordings: List[Recording],
+                 spans: Dict[str, Tuple[datetime, datetime]],
+                 exercises: List[Exercise]) -> Dict[str, List[Path]]:
+    """Map recording name -> saved files that came from it. A title names its recording
+    directly if the template has {recording}; otherwise its {start} time must fall inside
+    the recording's span (1 s slack for rounding). If recordings overlap in time, the one
+    whose folder name suggests the same exercise code wins, then the latest-starting one."""
+    out: Dict[str, List[Path]] = {}
+    by_name = {r.name: r for r in recordings}
+    guessed = {r.name: (r.guess_labels(exercises).get("exercise") or None) for r in recordings}
+    slack = timedelta(seconds=1)
+    for f in files:
+        target = None
+        if f.recording and f.recording in by_name:
+            target = f.recording
+        elif f.start is not None:
+            cands = [n for n, (a, b) in spans.items() if a - slack <= f.start <= b + slack]
+            if len(cands) > 1 and f.code:
+                same = [n for n in cands
+                        if guessed.get(n) and guessed[n].code.upper() == f.code.upper()]
+                cands = same or cands
+            if cands:
+                target = max(cands, key=lambda n: spans[n][0])
+        if target:
+            out.setdefault(target, []).append(f.path)
+    return out
+
+
+def move_to_trash(path: Path) -> bool:
+    """Move a file to the OS trash/recycle bin (recoverable). Returns False if the
+    platform can't, in which case the file is left alone."""
+    try:
+        from PySide6.QtCore import QFile
+        res = QFile.moveToTrash(str(path))
+        ok = res[0] if isinstance(res, tuple) else bool(res)
+        return ok and not path.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ------------------------------------------------------------- public data (read-only)
+@dataclass
+class PublicFile:
+    path: Path
+    activity: str
+    weight: Optional[float]
+    set_no: Optional[float]
+    reps: Optional[float]
+    encoded: Optional[float]
+
+    @property
+    def recorded(self) -> Optional[datetime]:
+        m = _DATETIME_SUFFIX.search(self.path.stem)
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d_%H-%M-%S") if m else None
+        except ValueError:
+            return None
+
+
+def _num_or_none(text: str) -> Optional[float]:
+    try:
+        v = float(text)
+        return v if np.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def list_public(folder: Path) -> List[PublicFile]:
+    """The public CSVs with their labels, read from the first data row of each file (the
+    file names aren't always well formed). Only reads; never writes."""
+    out = []
+    if not folder.is_dir():
+        return out
+    for f in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if not f.is_file() or f.suffix.lower() != ".csv" or f.name.startswith("."):
+            continue
+        try:
+            with open(f, newline="", encoding="utf-8-sig", errors="replace") as fh:
+                reader = csv.reader(fh)
+                header = [h.strip() for h in next(reader)]
+                row = next(reader, [])
+        except (OSError, StopIteration):
+            continue
+        get = dict(zip(header, row)).get
+        out.append(PublicFile(f, (get("activity") or "").strip() or "?",
+                              _num_or_none(get("weight")), _num_or_none(get("set")),
+                              _num_or_none(get("reps")), _num_or_none(get("activityEncoded"))))
+    return out
+
+
+def load_public(path: Path) -> SensorData:
+    """A public CSV's sensor columns (wristMotion_*), named without the prefix so they plot
+    like the raw recordings. Label columns (weight, set, ...) are left out."""
+    d = load_sensor(path)
+    keep = [i for i, c in enumerate(d.columns) if c.lower().startswith("wristmotion_")]
+    if not keep:  # unexpected layout: show whatever numeric columns there are
+        keep = list(range(len(d.columns)))
+    names = [re.sub(r"^wristmotion_", "", d.columns[i], flags=re.I) for i in keep]
+    return SensorData(path, d.t, names, d.values[:, keep])
+
+
+# ------------------------------------------------------------------ ideal filtering
+FILTER_KINDS = ("none", "lowpass", "highpass", "bandpass")
+
+
+def sample_rate(t: np.ndarray) -> float:
+    """Sampling rate from the median time step (the CSVs here are on a 100 Hz grid)."""
+    dt = np.diff(t)
+    dt = dt[dt > 0]
+    return 1.0 / float(np.median(dt)) if dt.size else 1.0
+
+
+def _fill_nans(y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Linearly bridge NaNs (edges held flat) so an FFT can run; returns (filled, nan mask)."""
+    bad = ~np.isfinite(y)
+    if not bad.any():
+        return y, bad
+    idx = np.arange(len(y))
+    good = ~bad
+    if good.sum() == 0:
+        return np.zeros_like(y), bad
+    return np.interp(idx, idx[good], y[good]), bad
+
+
+def passband_mask(freqs: np.ndarray, kind: str, f_lo: float, f_hi: float) -> np.ndarray:
+    if kind == "lowpass":
+        return freqs <= f_hi
+    if kind == "highpass":
+        return freqs >= f_lo
+    if kind == "bandpass":
+        return (freqs >= f_lo) & (freqs <= f_hi)
+    return np.ones_like(freqs, dtype=bool)
+
+
+@dataclass
+class Spectrum:
+    """Forward FFT of every column, computed once per file so that moving a cutoff only
+    needs a masked inverse FFT."""
+    freqs: np.ndarray
+    spec: np.ndarray          # (n_freqs, n_cols) complex
+    nan_mask: np.ndarray      # (n, n_cols) cells that were NaN in the input
+    n: int
+    fs: float
+
+
+def prepare_spectrum(values: np.ndarray, fs: float) -> Spectrum:
+    filled = np.empty_like(values, dtype=float)
+    bad = np.zeros(values.shape, dtype=bool)
+    for j in range(values.shape[1]):
+        filled[:, j], bad[:, j] = _fill_nans(values[:, j].astype(float))
+    n = values.shape[0]
+    return Spectrum(np.fft.rfftfreq(n, d=1.0 / fs), np.fft.rfft(filled, axis=0), bad, n, fs)
+
+
+def apply_ideal(sp: Spectrum, kind: str, f_lo: float, f_hi: float) -> np.ndarray:
+    keep = passband_mask(sp.freqs, kind, f_lo, f_hi)
+    out = np.fft.irfft(sp.spec * keep[:, None], n=sp.n, axis=0)
+    out[sp.nan_mask] = np.nan
+    return out
+
+
+def ideal_filter(values: np.ndarray, fs: float, kind: str, f_lo: float,
+                 f_hi: float) -> np.ndarray:
+    """Ideal (brick-wall) filter applied column by column: FFT, zero every frequency bin
+    outside the pass band, inverse FFT. Low-pass keeps 0..f_hi, high-pass keeps f_lo..fs/2,
+    band-pass keeps f_lo..f_hi. NaN cells stay NaN."""
+    if kind == "none" or values.shape[0] < 2:
+        return values
+    return apply_ideal(prepare_spectrum(values, fs), kind, f_lo, f_hi)
+
+
+def magnitude_spectrum(values: np.ndarray, fs: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Average single-sided magnitude spectrum of the columns (each with its mean removed),
+    for showing where a signal's energy is. Returns (frequencies Hz, magnitude)."""
+    n = values.shape[0]
+    if n < 2 or values.shape[1] == 0:
+        return np.zeros(1), np.zeros(1)
+    freqs = np.fft.rfftfreq(n, d=1.0 / fs)
+    acc = np.zeros(len(freqs))
+    used = 0
+    for j in range(values.shape[1]):
+        y, bad = _fill_nans(values[:, j].astype(float))
+        if bad.all():
+            continue
+        acc += np.abs(np.fft.rfft(y - y.mean())) * 2 / n
+        used += 1
+    return freqs, acc / max(used, 1)
+
+
+def recorder_of(rec: Recording) -> str:
+    """Who made a recording: the letters before the first '-'/'_' of its folder name,
+    e.g. 'MM-SQUAT_x6-2026-...' -> 'MM', 'KL_-_Walk-...' -> 'KL'."""
+    m = re.match(r"^([A-Za-z]+)(?=[-_ ])", rec.name)
+    return m.group(1).upper() if m else "?"
+
+
+def trimmed_origins(files: List[Path], recordings: List[Recording],
+                    spans: Dict[str, Tuple[datetime, datetime]], exercises: List[Exercise],
+                    cfg: dict) -> Dict[Path, Recording]:
+    """Map each trimmed CSV back to the raw recording it was cut from (via its title, the
+    same matching used for the 'saved' badges). Files that can't be matched are left out."""
+    if not files:
+        return {}
+    by_name = {r.name: r for r in recordings}
+    saved = scan_saved(files[0].parent, cfg)
+    out: Dict[Path, Recording] = {}
+    for rec_name, paths in assign_saved(saved, recordings, spans, exercises).items():
+        for p in paths:
+            out[p] = by_name[rec_name]
+    return out

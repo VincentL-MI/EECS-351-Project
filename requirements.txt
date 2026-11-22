@@ -2,3 +2,7 @@ numpy
 scipy
 matplotlib
 jupyter
+PySide6
+pyqtgraph
+scikit-learn
+pandas

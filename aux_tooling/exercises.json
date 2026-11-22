@@ -1,0 +1,20 @@
+{
+  "_help": "Exercise list for the CSV trim tool. 'code' is the shortcode used in file names and the 'activity' column. 'encoded' is the 'activityEncoded' value; codes that also appear in data_raw_public reuse the public value, new ones start at 40. 'aliases' are extra tokens used to auto-detect the exercise from a recording folder name (case-insensitive).",
+  "exercises": [
+    {"name": "Pull Up",                              "code": "APULL",  "encoded": 28, "aliases": ["PULL"]},
+    {"name": "Incline Dumbbell Bench Press",         "code": "30DBP",  "encoded": 11, "aliases": []},
+    {"name": "Incline Dumbbell Bicep Curl",          "code": "IDBC",   "encoded": 36, "aliases": []},
+    {"name": "Single Arm Overhead Tricep Extension", "code": "SAOCTE", "encoded": 32, "aliases": []},
+    {"name": "Single Arm Cable Lateral Raise",       "code": "SACLR",  "encoded": 14, "aliases": []},
+    {"name": "Machine Tricep Extension",             "code": "MTE",    "encoded": 22, "aliases": []},
+    {"name": "Neutral Grip Cable Row",               "code": "NCCR",   "encoded": 3,  "aliases": ["NGCR"]},
+    {"name": "Preacher Curls",                       "code": "PREC",   "encoded": 29, "aliases": []},
+    {"name": "Straight Bar Lat Pulldown",            "code": "SBLP",   "encoded": 1,  "aliases": []},
+    {"name": "Dumbbell Shoulder Press",              "code": "DSP",    "encoded": 12, "aliases": []},
+    {"name": "Romanian Deadlifts",                   "code": "RDL",    "encoded": 43, "aliases": []},
+    {"name": "Squats",                               "code": "SQUAT",  "encoded": 44, "aliases": []},
+    {"name": "Running",                              "code": "RUN",    "encoded": 40, "aliases": ["RUNNING"]},
+    {"name": "Walking",                              "code": "WALK",   "encoded": 41, "aliases": ["WALKING"]},
+    {"name": "Stair Stepper",                        "code": "STAIR",  "encoded": 42, "aliases": ["STAIRSTEPPER", "STAIRS"]}
+  ]
+}

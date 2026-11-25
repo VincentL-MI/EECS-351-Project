@@ -90,6 +90,35 @@ filter box matches initials too (type `KL`). A file whose title matches no recor
 - `exercises.json` holds the exercise names, shortcodes, `activityEncoded` values and aliases
   for auto-detection. Edit it, then click **Reload list**.
 
+## Checking data validity
+`validate_recordings.py` sanity-checks every raw recording and every trimmed CSV. It's
+read-only and never modifies data.
+
+```bash
+python aux_tooling/validate_recordings.py                    # full report
+python aux_tooling/validate_recordings.py --only MM-30DBP     # just some recordings
+python aux_tooling/validate_recordings.py --plots /tmp/plots  # + one diagnostic PNG each
+```
+
+For each recording it checks:
+- **Timing:** about 100 Hz, with no gaps, duplicate or out-of-order samples.
+- **Units:** gravity is 1 g.
+- **Attitude:** the quaternion agrees with the gravity direction.
+- **Physics:** `gravity + acceleration` equals the raw watch accelerometer
+  (`WatchAccelerometerUncalibrated.csv`). This proves the acceleration is real and not
+  damped or flattened. A small timing offset between the two streams is found and removed,
+  and impact spikes are left out.
+- **Movement:** how much the wrist moves compared with the public files for the same
+  exercise.
+- **Spikes:** impacts above 3 g, with their times, so you know what to trim.
+
+Trimmed CSVs also get header, 100 Hz grid, empty-cell and spike checks. It exits with code 1
+if anything FAILs.
+
+The plots in both tabs now **ignore spikes when scaling the y-axis**. Before, one 10 g knock
+made the rest of a recording look flat. Off-scale peaks are noted in the plot title, and the
+"Ignore spikes in y-scale" checkbox turns this off.
+
 ## Troubleshooting: "Python quit unexpectedly" on macOS
 If the project is inside an iCloud-synced folder (Desktop & Documents in iCloud Drive),
 iCloud keeps setting the Finder *hidden* flag on files inside `.venv`. Qt skips hidden

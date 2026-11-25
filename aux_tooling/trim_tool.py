@@ -258,6 +258,16 @@ class FlowLayout(QLayout):
         return y + line_h - rect.y()
 
 
+def spike_toggle(plots: "PlotStack") -> QCheckBox:
+    box = QCheckBox("Ignore spikes in y-scale")
+    box.setChecked(plots.robust_y)
+    box.setToolTip("Scale each plot to the bulk of the visible data so brief impact spikes "
+                   "don't flatten everything else. Off-scale peaks are noted in the plot "
+                   "title; hover still shows true values.")
+    box.toggled.connect(plots.set_robust_y)
+    return box
+
+
 class GroupChips(QWidget):
     """Wrapping row of toggle chips, one per plot group ("Plots: rotationRate gravity ...")."""
 
@@ -389,6 +399,14 @@ class PlotStack(QWidget):
         self.bounds = (0.0, 1.0)
         self.region = (0.0, 1.0)
         self._hover_idx: Optional[int] = None
+        # Robust y-scaling: fit each plot's y-axis to the bulk of the visible data (0.5-99.5
+        # percentile) so a few impact spikes don't squash the real movement into a flat line.
+        self.robust_y = True
+        self._clipped: Dict[int, float] = {}   # plot index -> most extreme off-scale value
+        self._yscale_timer = QTimer(self)
+        self._yscale_timer.setSingleShot(True)
+        self._yscale_timer.setInterval(30)
+        self._yscale_timer.timeout.connect(self._rescale_y)
 
         self.glw = pg.GraphicsLayoutWidget()
         self.glw.ci.setContentsMargins(4, 4, 12, 4)
@@ -447,11 +465,13 @@ class PlotStack(QWidget):
             self.plots[0].setXRange(*old_range, padding=0)
         else:
             self.fit_all()
+        self._rescale_y()
 
     def _build(self) -> None:
         self.glw.clear()
         self.plots, self.curves, self.regions, self.shades, self.cursors = [], [], [], [], []
         self.ghosts = []
+        self._clipped = {}
         self._ghost_applied = None
         for gi, (gname, cols) in enumerate(self.groups):
             p = self.glw.addPlot(row=gi, col=0)
@@ -469,8 +489,11 @@ class PlotStack(QWidget):
                 # Axes also draw the grid across the whole plot: cache them too.
                 axis.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
             vb = p.getViewBox()
-            vb.enableAutoRange(axis="y")
-            vb.setAutoVisible(y=True)
+            if self.robust_y:
+                vb.disableAutoRange(axis="y")
+            else:
+                vb.enableAutoRange(axis="y")
+                vb.setAutoVisible(y=True)
             if gi == len(self.groups) - 1:
                 p.setLabel("bottom", "seconds elapsed (s)", color=TEXT_2)
             else:
@@ -503,6 +526,7 @@ class PlotStack(QWidget):
             self.curves.append(curves)
             self.cursors.append(cur)
         self.glw.setMinimumHeight(self.MIN_PLOT_H * len(self.groups) + 30)
+        self.plots[0].sigXRangeChanged.connect(lambda *_: self._yscale_timer.start())
         self._update_data()
         for gi in range(len(self.groups)):
             # Full setTitle once (sizes the title row); hover updates bypass layout.
@@ -564,6 +588,51 @@ class PlotStack(QWidget):
             self._set_title_fast(gi, None)
         self.set_region(*self.region)
 
+    def set_robust_y(self, on: bool) -> None:
+        self.robust_y = on
+        for p in self.plots:
+            vb = p.getViewBox()
+            if on:
+                vb.disableAutoRange(axis="y")
+            else:
+                vb.enableAutoRange(axis="y")
+                vb.setAutoVisible(y=True)
+        self._rescale_y()
+
+    def _rescale_y(self) -> None:
+        """Fit each plot's y-axis to the 0.5-99.5 percentile of what's visible, and note
+        in its title when rarer peaks go off-scale (hover still shows true values)."""
+        if not self.plots or self.data is None:
+            return
+        self._clipped = {}
+        if self.robust_y:
+            x0, x1 = self.plots[0].viewRange()[0]
+            sources = [self.data] + ([self.ghost_data] if self.ghost_data is not None else [])
+            for gi, (gname, cols) in enumerate(self.groups):
+                chunks = []
+                for src in sources:
+                    i0, i1 = np.searchsorted(src.t, [x0, x1])
+                    i0, i1 = max(i0 - 1, 0), min(i1 + 1, len(src.t))
+                    for c in cols:
+                        if c in src.columns:
+                            chunks.append(src.column(c)[i0:i1])
+                if not chunks:
+                    continue
+                vals = np.concatenate(chunks)
+                vals = vals[np.isfinite(vals)]
+                if vals.size == 0:
+                    continue
+                sample = vals[:: max(1, vals.size // 10000)]  # plenty for a 0.5-99.5% range
+                lo, hi = np.percentile(sample, [0.5, 99.5])
+                pad = max((hi - lo) * 0.08, 1e-3 * max(1.0, abs(hi), abs(lo)))
+                lo, hi = lo - pad, hi + pad
+                self.plots[gi].setYRange(lo, hi, padding=0)
+                vmin, vmax = float(vals.min()), float(vals.max())
+                if vmax > hi or vmin < lo:
+                    self._clipped[gi] = vmax if abs(vmax) >= abs(vmin) else vmin
+        for gi in range(len(self.groups)):
+            self._set_title_fast(gi, self._hover_idx)
+
     def _title_html(self, gi: int, idx: Optional[int]) -> str:
         gname, cols = self.groups[gi]
         parts = [f"<b style='color:{TEXT}'>{html.escape(gname)}</b>"]
@@ -583,6 +652,9 @@ class PlotStack(QWidget):
             parts.append(f"{swatch}&nbsp;<span style='color:{TEXT_2}'>{text}</span>")
         if self.ghost_data is not None:
             parts.append(f"<span style='color:{TEXT_3}'>&#9644;&nbsp;original</span>")
+        if gi in self._clipped:
+            parts.append(f"<span style='color:{WARN}'>&#9650; peaks off-scale "
+                         f"(up to {self._clipped[gi]:+.1f})</span>")
         return "&nbsp;&nbsp;&nbsp;".join(parts)
 
     def _set_title_fast(self, gi: int, idx: Optional[int]) -> None:
@@ -981,6 +1053,7 @@ class PublicTab(QWidget):
         b = QPushButton("Fit all")
         b.clicked.connect(lambda: self.plots.fit_all())
         bottom.addWidget(b)
+        bottom.addWidget(spike_toggle(self.plots))
         bottom.addSpacing(8)
         bottom.addWidget(ElidedLabel("Scroll to zoom  ·  drag to pan  ·  hover for values  ·  "
                                      "filters are only for viewing, files are never changed",
@@ -1321,6 +1394,7 @@ class MainWindow(QMainWindow):
             b = QPushButton(text)
             b.clicked.connect(fn)
             bottom.addWidget(b)
+        bottom.addWidget(spike_toggle(self.plots))
         bottom.addSpacing(8)
         hint = ElidedLabel("Drag the white edges (or the shaded band) to trim  ·  "
                            "scroll to zoom  ·  drag to pan", "faint", mode=Qt.ElideRight)

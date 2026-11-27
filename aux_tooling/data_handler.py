@@ -1,25 +1,27 @@
-"""Recording Trimmer: view raw SensorLogger recordings, trim a segment, label it
-with an exercise and save it in the data_raw_public CSV format.
+"""Data Handler: view raw SensorLogger recordings, trim a segment, label it with an
+exercise and save it in the data_raw_public CSV format; view the public and trimmed CSVs;
+and hand-pick custom train/test sets (manual_train / manual_test) by drag and drop.
 
 Run from the repo root (with the venv active):
-    python aux_tooling/trim_tool.py
+    python aux_tooling/data_handler.py
 """
 from __future__ import annotations
 
 import html
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 
 import numpy as np
-from PySide6.QtCore import QFileSystemWatcher, QPoint, QRect, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QFileSystemWatcher, QMimeData, QPoint, QRect, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QKeySequence, QPainter,
                            QPalette)
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QCheckBox, QGraphicsItem, QGraphicsView, QSplitter, QStyle, QStyledItemDelegate,
@@ -82,6 +84,9 @@ QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ background: {RAISED}; border: 1px solid {BORDER};
     selection-background-color: {ACCENT}; outline: none; padding: 4px; }}
 QListWidget {{ background: transparent; border: none; outline: none; }}
+QListWidget#bin {{ border: 1px dashed {BORDER}; border-radius: 8px; padding: 2px; }}
+QListWidget#bin[dropping="true"], QListWidget#pool[dropping="true"] {{
+    border: 1px solid {ACCENT}; border-radius: 8px; background: #182433; }}
 QLabel#filename {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 6px;
     padding: 7px 8px; color: {TEXT};
     font-family: Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size: 12px; }}
@@ -1116,7 +1121,7 @@ class PublicTab(QWidget):
         self._filter_list(self.search.text())
         if not self.files:
             what = ("Save some trimmed CSVs in the Trim & label tab first."
-                    if self.source == "trimmed" else "Set public_data_dir in trim_tool_config.json.")
+                    if self.source == "trimmed" else "Set public_data_dir in data_handler_config.json.")
             self.plots.show_message(f"No CSVs found in\n{folder}\n\n{what}")
         for i in range(self.list.count()):
             if self.list.item(i).data(Qt.UserRole).path == prev:
@@ -1259,11 +1264,494 @@ class PublicTab(QWidget):
         self._apply_filter(keep_view=True)
 
 
+# ------------------------------------------------------------------- train/test split
+MIME_PATHS = "application/x-datahandler-paths"
+
+
+class DropList(QListWidget):
+    """File list you can drag from and drop onto (the pool and the train/test bins). A drop
+    is passed to on_drop(paths, role) after the drag finishes; the lists are then rebuilt
+    from disk, so nothing here moves items itself."""
+
+    def __init__(self, role: str, row_fn, on_drop, on_delete=None,
+                 empty_text: str = "") -> None:
+        super().__init__()
+        self.role = role
+        self._on_drop = on_drop
+        self._on_delete = on_delete
+        self.empty_text = empty_text
+        self.setObjectName("pool" if role == "pool" else "bin")
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.CopyAction)
+        self.setUniformItemSizes(True)
+        self.setMouseTracking(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setItemDelegate(TwoLineDelegate(row_fn))
+
+    def selected_paths(self) -> List[Path]:
+        return [it.data(Qt.UserRole).path for it in self.selectedItems() if not it.isHidden()]
+
+    # -- drag out
+    def mimeTypes(self):  # noqa: N802
+        return [MIME_PATHS, "text/uri-list"]
+
+    def mimeData(self, items):  # noqa: N802
+        md = QMimeData()
+        md.setData(MIME_PATHS, "\n".join(str(it.data(Qt.UserRole).path)
+                                         for it in items).encode())
+        return md
+
+    def supportedDropActions(self):  # noqa: N802
+        return Qt.CopyAction
+
+    # -- drop in (from another list, or .csv files from Finder/Explorer)
+    @staticmethod
+    def _paths(md) -> List[Path]:
+        if md.hasFormat(MIME_PATHS):
+            return [Path(p) for p in bytes(md.data(MIME_PATHS)).decode().split("\n") if p]
+        if md.hasUrls():
+            return [Path(u.toLocalFile()) for u in md.urls()
+                    if u.isLocalFile() and u.toLocalFile().lower().endswith(".csv")]
+        return []
+
+    def _set_dropping(self, on: bool) -> None:
+        self.setProperty("dropping", on)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def dragEnterEvent(self, e) -> None:  # noqa: N802
+        if e.source() is not self and self._paths(e.mimeData()):
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
+            self._set_dropping(True)
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e) -> None:  # noqa: N802
+        if e.source() is not self and self._paths(e.mimeData()):
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
+        else:
+            e.ignore()
+
+    def dragLeaveEvent(self, e) -> None:  # noqa: N802
+        self._set_dropping(False)
+        e.accept()
+
+    def dropEvent(self, e) -> None:  # noqa: N802
+        self._set_dropping(False)
+        paths = self._paths(e.mimeData())
+        # Copy (never Move) so Qt doesn't delete rows from the source list itself.
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
+        if paths:   # after the drag returns, so the source list isn't rebuilt mid-drag
+            QTimer.singleShot(0, lambda: self._on_drop(paths, self.role))
+
+    def keyPressEvent(self, e) -> None:  # noqa: N802
+        if self._on_delete and e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            paths = self.selected_paths()
+            if paths:
+                self._on_delete(paths)
+            return
+        super().keyPressEvent(e)
+
+    def paintEvent(self, e) -> None:  # noqa: N802
+        super().paintEvent(e)
+        if self.empty_text and not any(not self.item(i).isHidden()
+                                       for i in range(self.count())):
+            p = QPainter(self.viewport())
+            p.setPen(QColor(TEXT_3))
+            p.drawText(self.viewport().rect().adjusted(16, 16, -16, -16),
+                       int(Qt.AlignCenter | Qt.TextWordWrap), self.empty_text)
+
+
+class SplitTab(QWidget):
+    """Build custom train/test sets by hand: drag CSVs from our trimmed data and the public
+    data into the manual_train / manual_test bins. Bins hold copies, so the source folders
+    are never changed. A file can only be in one bin at a time."""
+
+    BINS = {"train": ("Train", "manual_train_dir", "manual_train"),
+            "test": ("Test", "manual_test_dir", "manual_test")}
+
+    def __init__(self, win: "MainWindow") -> None:
+        super().__init__()
+        self.win = win
+        self.pool: List[tc.PoolFile] = []
+        self.bins: Dict[str, List[tc.PoolFile]] = {"train": [], "test": []}
+        self._where: Dict[str, str] = {}      # file name -> bin it's in
+        self._who_col: Dict[str, str] = {}
+        self.source = "all"
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(lambda _p: self._reload_timer.start())
+        self._reload_timer = QTimer(self)
+        self._reload_timer.setSingleShot(True)
+        self._reload_timer.setInterval(250)
+        self._reload_timer.timeout.connect(self.reload)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+        split = QSplitter(Qt.Horizontal)
+        split.setHandleWidth(10)
+        split.setChildrenCollapsible(False)
+        outer.addWidget(split, 1)
+
+        # left: every available CSV
+        left = Panel()
+        left.setMinimumWidth(380)
+        head = QHBoxLayout()
+        head.addWidget(label("All data", "h1"))
+        head.addStretch(1)
+        self.pool_count = label("", "faint")
+        head.addWidget(self.pool_count)
+        left.lay.addLayout(head)
+        src_row = QHBoxLayout()
+        src_row.setSpacing(6)
+        grp = QButtonGroup(self)
+        self.src_btns = {}
+        for key, text, tip in (("all", "All", "Our trimmed CSVs and the public CSVs"),
+                               ("ours", "Ours", "Trimmed CSVs we recorded (output_dir)"),
+                               ("public", "Public", "The public dataset (public_data_dir)")):
+            b = QToolButton()
+            b.setObjectName("chip")
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self._set_source(k))
+            grp.addButton(b)
+            self.src_btns[key] = b
+            src_row.addWidget(b)
+        self.src_btns["all"].setChecked(True)
+        src_row.addStretch(1)
+        self.hide_binned = QCheckBox("Hide files in a bin")
+        self.hide_binned.setToolTip("Only list files that aren't in Train or Test yet")
+        self.hide_binned.toggled.connect(lambda _: self._apply_filters())
+        src_row.addWidget(self.hide_binned)
+        left.lay.addLayout(src_row)
+        filt = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter: code, name, MM, KL, date (24 Nov)…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda _: self._apply_filters())
+        filt.addWidget(self.search, 3)
+        self.ex_filter = QComboBox()
+        self.ex_filter.setMinimumWidth(150)
+        self.ex_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.ex_filter.currentIndexChanged.connect(lambda _: self._apply_filters())
+        filt.addWidget(self.ex_filter, 2)
+        left.lay.addLayout(filt)
+        self.pool_list = DropList("pool", lambda i: self._row(i, in_pool=True), self._drop,
+                                  empty_text="No CSVs match the filters.")
+        self.pool_list.setToolTip("")
+        left.lay.addWidget(self.pool_list, 1)
+        btns = QHBoxLayout()
+        for key in ("train", "test"):
+            b = QPushButton(f"Add selected to {self.BINS[key][0]}  →")
+            b.clicked.connect(lambda _=False, k=key: self._place(
+                self.pool_list.selected_paths(), k))
+            btns.addWidget(b)
+        left.lay.addLayout(btns)
+        left.lay.addWidget(label("Drag files into a bin (⇧/⌘-click to pick several). Drag a "
+                                 "file back here, or press Delete in a bin, to take it out.",
+                                 "faint", wrap=True))
+        split.addWidget(left)
+
+        # right: the two bins
+        self.bin_lists: Dict[str, DropList] = {}
+        self.bin_counts: Dict[str, QLabel] = {}
+        self.bin_paths: Dict[str, ElidedLabel] = {}
+        self.bin_summaries: Dict[str, QLabel] = {}
+        for key in ("train", "test"):
+            split.addWidget(self._bin_panel(key))
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setStretchFactor(2, 1)
+        split.setSizes([560, 460, 460])
+
+        self.check = label("", "fmt_idle", wrap=True)
+        self.check.setTextFormat(Qt.RichText)
+        outer.addWidget(self.check)
+
+    def _bin_panel(self, key: str) -> QWidget:
+        title, _, _ = self.BINS[key]
+        p = Panel()
+        p.setMinimumWidth(300)
+        head = QHBoxLayout()
+        head.addWidget(label(title, "h1"))
+        head.addStretch(1)
+        self.bin_counts[key] = label("", "faint")
+        head.addWidget(self.bin_counts[key])
+        p.lay.addLayout(head)
+        self.bin_paths[key] = ElidedLabel("", "path")
+        p.lay.addWidget(self.bin_paths[key])
+        summary = label("", "muted", wrap=True)
+        summary.setTextFormat(Qt.RichText)
+        summary.setStyleSheet("font-size: 12px;")
+        self.bin_summaries[key] = summary
+        p.lay.addWidget(summary)
+        lst = DropList(key, lambda i: self._row(i, in_pool=False), self._drop,
+                       on_delete=self._remove,
+                       empty_text=f"Drag CSVs here to use them for {title.lower()}ing.")
+        self.bin_lists[key] = lst
+        p.lay.addWidget(lst, 1)
+        row = QHBoxLayout()
+        b = QPushButton("Remove selected")
+        b.clicked.connect(lambda: self._remove(lst.selected_paths()))
+        row.addWidget(b)
+        b = QPushButton("Clear…")
+        b.clicked.connect(lambda: self._clear(key))
+        row.addWidget(b)
+        row.addStretch(1)
+        b = QPushButton("Open folder")
+        b.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(self.bin_dir(key)))))
+        row.addWidget(b)
+        p.lay.addLayout(row)
+        return p
+
+    # -- data
+    def bin_dir(self, key: str) -> Path:
+        _, cfg_key, default = self.BINS[key]
+        return tc.resolve_path(self.win.cfg.get(cfg_key, default))
+
+    def ensure_loaded(self) -> None:
+        self.reload()
+
+    def reload(self) -> None:
+        w = self.win
+        for key in self.BINS:
+            self.bin_dir(key).mkdir(parents=True, exist_ok=True)
+        self.pool = tc.pool_files(w.cfg, w.recordings, w._spans, w.exercises)
+        for key in self.BINS:
+            self.bins[key] = tc.bin_files(self.bin_dir(key), self.pool)
+            self.bin_paths[key].setText(tc.to_config_path(self.bin_dir(key)) + "/")
+        self._where = {f.name: key for key in self.BINS for f in self.bins[key]}
+        recorders = sorted({f.who for f in self.pool} - {"Public", "?"})
+        self._who_col = {who: SERIES[i % len(SERIES)] for i, who in enumerate(recorders)}
+        self._who_col.update({"Public": TEXT_3, "?": WARN})
+        self._fill(self.pool_list, self.pool)
+        for key in self.BINS:
+            self._fill(self.bin_lists[key], self.bins[key])
+        self._fill_exercise_filter()
+        self._apply_filters()
+        self._update_summaries()
+        self._watch()
+
+    def _watch(self) -> None:
+        cfg = self.win.cfg
+        dirs = {str(tc.resolve_path(cfg["output_dir"])),
+                str(tc.resolve_path(cfg["public_data_dir"]))}
+        dirs |= {str(self.bin_dir(k)) for k in self.BINS}
+        dirs = {d for d in dirs if Path(d).is_dir()}
+        current = set(self._watcher.directories())
+        if current - dirs:
+            self._watcher.removePaths(list(current - dirs))
+        if dirs - current:
+            self._watcher.addPaths(list(dirs - current))
+
+    def _names(self) -> Dict[str, str]:
+        return {e.code.upper(): e.name for e in self.win.exercises}
+
+    def _fill(self, lst: DropList, files: List[tc.PoolFile]) -> None:
+        selected = set(lst.selected_paths())
+        scroll = lst.verticalScrollBar().value()
+        names = self._names()
+        lst.blockSignals(True)
+        lst.clear()
+        for f in sorted(files, key=lambda f: (f.info.activity.upper(),
+                                              f.when or datetime.min, f.name)):
+            when = f"{f.when:%d %b %Y %Y-%m-%d}" if f.when else ""
+            # item text is what the filter box searches
+            item = QListWidgetItem(f"{f.name} {f.info.activity} "
+                                   f"{names.get(f.info.activity.upper(), '')} {f.who} "
+                                   f"{f.source} {when}")
+            item.setData(Qt.UserRole, f)
+            item.setToolTip(self._tooltip(f))
+            lst.addItem(item)
+            item.setSelected(f.path in selected)
+        lst.blockSignals(False)
+        lst.verticalScrollBar().setValue(scroll)
+
+    def _fill_exercise_filter(self) -> None:
+        current = self.ex_filter.currentData()
+        names = self._names()
+        counts: Dict[str, int] = {}
+        for f in self.pool:
+            counts[f.info.activity] = counts.get(f.info.activity, 0) + 1
+        self.ex_filter.blockSignals(True)
+        self.ex_filter.clear()
+        self.ex_filter.addItem("All exercises", None)
+        for code in sorted(counts, key=str.upper):
+            name = names.get(code.upper())
+            self.ex_filter.addItem(f"{code} · {name} ({counts[code]})" if name
+                                   else f"{code} ({counts[code]})", code)
+        i = self.ex_filter.findData(current) if current else 0
+        self.ex_filter.setCurrentIndex(max(i, 0))
+        self.ex_filter.blockSignals(False)
+
+    def _set_source(self, source: str) -> None:
+        self.source = source
+        self._apply_filters()
+
+    def _apply_filters(self) -> None:
+        text = self.search.text().strip().lower()
+        code = self.ex_filter.currentData()
+        hide_binned = self.hide_binned.isChecked()
+        shown = 0
+        for i in range(self.pool_list.count()):
+            item = self.pool_list.item(i)
+            f: tc.PoolFile = item.data(Qt.UserRole)
+            hide = ((self.source != "all" and f.source != self.source)
+                    or (code is not None and f.info.activity != code)
+                    or (hide_binned and f.name in self._where)
+                    or (bool(text) and text not in item.text().lower()))
+            item.setHidden(hide)
+            shown += not hide
+        total = len(self.pool)
+        self.pool_count.setText(f"{shown} of {total}" if shown != total else str(total))
+        self.pool_list.viewport().update()
+
+    # -- rows
+    def _row(self, index, in_pool: bool):
+        f: tc.PoolFile = index.data(Qt.UserRole)
+        info = f.info
+        name = self._names().get(info.activity.upper(), "")
+        title = f"{info.activity}  ·  {name}" if name else info.activity
+        bits = [f"{f.when:%d %b %Y · %H:%M}" if f.when else "date unknown"]
+        if info.set_no is not None:
+            bits.append(f"set {info.set_no:g}")
+        bits.append(f"{info.reps:g} reps" if info.reps is not None else "? reps")
+        if info.weight is not None:
+            bits.append(f"W {info.weight:g}")
+        badge = "by ?" if f.who == "?" else f.who
+        col = self._who_col.get(f.who, TEXT_2)
+        dim = False
+        if in_pool and f.name in self._where:
+            badge += f"  ·  in {self._where[f.name]}"
+            dim = True
+        return title, "  ·  ".join(bits), badge, col, dim
+
+    def _tooltip(self, f: tc.PoolFile) -> str:
+        names = self._names()
+        src = {"ours": "Our trimmed data", "public": "Public dataset",
+               "unknown": "Not found in our trimmed data or the public data"}[f.source]
+        lines = [f.name, "",
+                 f"Exercise: {names.get(f.info.activity.upper(), '?')} ({f.info.activity})",
+                 f"Recorded by: {f.who if f.who not in ('?',) else 'unknown'}",
+                 f"Recorded: {f.when:%a %d %b %Y, %H:%M:%S}" if f.when else "Recorded: unknown",
+                 f"Source: {src}"]
+        if f.name in self._where:
+            lines.append(f"In bin: {self._where[f.name]}")
+        return "\n".join(lines)
+
+    # -- summaries
+    @staticmethod
+    def _counts(values) -> str:
+        c: Dict[str, int] = {}
+        for v in values:
+            c[v] = c.get(v, 0) + 1
+        return "  ·  ".join(f"{html.escape(k)} ×{n}"
+                            for k, n in sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    def _update_summaries(self) -> None:
+        for key in self.BINS:
+            files = self.bins[key]
+            self.bin_counts[key].setText(f"{len(files)} file{'s' * (len(files) != 1)}")
+            if not files:
+                self.bin_summaries[key].setText(f"<span style='color:{TEXT_3}'>Empty</span>")
+                continue
+            dates = sorted({f.when.date() for f in files if f.when})
+            day_counts = self._counts(f"{f.when:%d %b %y}" if f.when else "?"
+                                      for f in sorted(files, key=lambda f: f.when or datetime.min))
+            b = f"<span style='color:{TEXT_3}'>"
+            self.bin_summaries[key].setText(
+                f"{b}Exercises</span>&nbsp; {self._counts(f.info.activity for f in files)}<br>"
+                f"{b}Recorded by</span>&nbsp; {self._counts(f.who for f in files)}<br>"
+                f"{b}Dates ({len(dates)})</span>&nbsp; {day_counts}")
+        train = {f.info.activity for f in self.bins["train"]}
+        test = {f.info.activity for f in self.bins["test"]}
+        hint = ("To train on these bins, set <code>\"data_dirs\": [\"manual_train\", "
+                "\"manual_test\"]</code> and <code>\"test_groups\": [\"manual_test\"]</code> in "
+                "splits/data_split.json.")
+        problems = []
+        if test - train:
+            problems.append("In Test but not in Train (the model can't learn these): "
+                            + ", ".join(sorted(test - train)))
+        if train and test and train - test:
+            problems.append("In Train but not tested: " + ", ".join(sorted(train - test)))
+        unknown = [f.name for k in self.BINS for f in self.bins[k] if f.source == "unknown"]
+        if unknown:
+            problems.append(f"{len(unknown)} bin file(s) aren't in our trimmed or the public "
+                            "data, so who/when is unknown")
+        if problems:
+            obj, text = "fmt_warn", "⚠ " + "<br>⚠ ".join(map(html.escape, problems))
+        elif not (train and test):
+            obj, text = "fmt_idle", ("Both bins are empty." if not (train or test)
+                                     else f"{'Test' if train else 'Train'} is empty.")
+        else:
+            obj, text = "fmt_ok", (f"✓ {len(self.bins['train'])} train / "
+                                   f"{len(self.bins['test'])} test files, every exercise "
+                                   "in Test is also in Train.")
+        self.check.setObjectName(obj)
+        self.check.style().unpolish(self.check)
+        self.check.style().polish(self.check)
+        self.check.setText(f"{text}<br><span style='color:{TEXT_3}'>{hint}</span>")
+
+    # -- actions
+    def _drop(self, paths: List[Path], role: str) -> None:
+        if role == "pool":
+            self._remove(paths)
+        else:
+            self._place(paths, role)
+
+    def _place(self, paths: List[Path], key: str) -> None:
+        if not paths:
+            self.win.statusBar().showMessage("Select some files first.", 4000)
+            return
+        other = "test" if key == "train" else "train"
+        n, problems = tc.place_in_bin(paths, self.bin_dir(key), self.bin_dir(other))
+        self.reload()
+        self._report(f"Put {n} file{'s' * (n != 1)} in {self.BINS[key][0]} "
+                     f"({tc.to_config_path(self.bin_dir(key))})", problems)
+
+    def _remove(self, paths: List[Path]) -> None:
+        if not paths:
+            self.win.statusBar().showMessage("Select some files first.", 4000)
+            return
+        n, problems = tc.remove_from_bin(paths, [self.bin_dir(k) for k in self.BINS],
+                                         {f.name for f in self.pool})
+        self.reload()
+        self._report(f"Took {n} file{'s' * (n != 1)} out of the bins", problems)
+
+    def _clear(self, key: str) -> None:
+        files = self.bins[key]
+        if not files:
+            return
+        title = self.BINS[key][0]
+        ok = QMessageBox.question(
+            self, f"Clear {title}",
+            f"Take all {len(files)} files out of {tc.to_config_path(self.bin_dir(key))}?\n\n"
+            "These are copies: the originals in data_formatted / data_raw_public stay. "
+            "(A file that exists only in the bin is moved to the Trash.)")
+        if ok == QMessageBox.Yes:
+            self._remove([f.path for f in files])
+
+    def _report(self, msg: str, problems: List[str]) -> None:
+        self.win.statusBar().showMessage(msg, 6000)
+        if problems:
+            QMessageBox.warning(self, "Some files weren't changed", "\n".join(problems[:20]))
+
+
 # ---------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Recording Trimmer")
+        self.setWindowTitle("Data Handler")
         self.cfg = tc.load_config()
         self.exercises: List[tc.Exercise] = []
         self.recordings: List[tc.Recording] = []
@@ -1301,10 +1789,12 @@ class MainWindow(QMainWindow):
         self.public_tab = PublicTab(self)
         self.public_tab.setObjectName("root")
         self.tabs.addTab(self.public_tab, "Viewer (read-only)")
-        # Read the public folder the first time its tab is opened.
+        self.split_tab = SplitTab(self)
+        self.split_tab.setObjectName("root")
+        self.tabs.addTab(self.split_tab, "Train/test split")
+        # Re-read a tab's folders whenever it's opened (picks up newly saved files).
         self.tabs.currentChanged.connect(
-            lambda i: self.public_tab.ensure_loaded() if self.tabs.widget(i) is self.public_tab
-            else None)
+            lambda i: getattr(self.tabs.widget(i), "ensure_loaded", lambda: None)())
         outer = QHBoxLayout(root)
         outer.setContentsMargins(10, 10, 10, 10)
         splitter = QSplitter(Qt.Horizontal)
@@ -2109,7 +2599,7 @@ def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
-    app.setApplicationName("Recording Trimmer")
+    app.setApplicationName("Data Handler")
     apply_theme(app)
     win = MainWindow()
     win.resize(1480, 900)

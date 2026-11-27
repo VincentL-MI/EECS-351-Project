@@ -1,0 +1,15 @@
+{
+    "_help": "Defines train/test split for DecTree",
+    "models": ["tree", "knn", "bayes", "svm", "nn"],
+    "data_dirs": ["manual_test", "manual_train"],
+    "test_groups": ["manual_test"],
+    "classes": ["30DBP", "PREC", "SBLP", "PULL"], 
+    "window_size": 300,
+    "overlap": 0.5,
+    "calculate_features": true,
+    "train_cols": ["wristMotion_rotationRateX", "wristMotion_rotationRateY", "wristMotion_rotationRateZ",
+    "wristMotion_gravityX", "wristMotion_gravityY", "wristMotion_gravityZ",
+    "wristMotion_accelerationX", "wristMotion_accelerationY", "wristMotion_accelerationZ",
+    "wristMotion_quaternionW", "wristMotion_quaternionX", "wristMotion_quaternionY",
+    "wristMotion_quaternionZ"]
+}

@@ -1,4 +1,4 @@
-"""Non-GUI logic for the CSV trim tool: config, recordings, sensor loading, export.
+"""Non-GUI logic for the Data Handler (data_handler.py): config, recordings, sensor loading, export.
 
 Kept separate from the GUI so it can be imported from notebooks or tested on its own.
 """
@@ -18,7 +18,7 @@ import numpy as np
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOL_DIR.parent
-CONFIG_PATH = TOOL_DIR / "trim_tool_config.json"
+CONFIG_PATH = TOOL_DIR / "data_handler_config.json"
 
 DEFAULT_CONFIG = {
     "raw_data_dir": "data_raw_ours",
@@ -30,6 +30,8 @@ DEFAULT_CONFIG = {
     "filename_template": "{date}_{code}{weight}{set}_R{reps}-{start}",
     "unknown_reps_token": "UNK",
     "public_data_dir": "data_raw_public",
+    "manual_train_dir": "manual_train",
+    "manual_test_dir": "manual_test",
 }
 
 # Column layout of the CSVs in data_raw_public. Exports follow it exactly.
@@ -533,7 +535,7 @@ def format_issues(req: ExportRequest, wrist: Optional[SensorData],
         return []
     if not is_watch_sensor(wrist.path.stem):
         return [("error", f"{wrist.path.name} is phone data. The public dataset is watch-only, "
-                 "so set export_sensor in trim_tool_config.json to a watch stream "
+                 "so set export_sensor in data_handler_config.json to a watch stream "
                  "(WristMotion).")]
     rows, total, per_col, missing = blank_sensor_cells(wrist, req.start_s, req.end_s, cfg)
     if len(missing) == len(WRIST_FIELDS):
@@ -854,3 +856,98 @@ def trimmed_origins(files: List[Path], recordings: List[Recording],
         for p in paths:
             out[p] = by_name[rec_name]
     return out
+
+
+# ------------------------------------------------------------ manual train/test bins
+@dataclass
+class PoolFile:
+    """A labelled CSV that can go in a manual train/test bin, with what's needed to sort it:
+    exercise, who recorded it and when."""
+    path: Path                    # where the file is (source folder, or a bin)
+    source: str                   # "ours", "public" or "unknown"
+    info: PublicFile
+    who: str                      # recorder initials ("MM"), "Public" or "?"
+    when: Optional[datetime]      # when the recording was made
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+
+def pool_files(cfg: dict, recordings: List[Recording],
+               spans: Dict[str, Tuple[datetime, datetime]],
+               exercises: List[Exercise]) -> List[PoolFile]:
+    """Every CSV that can be put in a bin: our trimmed CSVs (output_dir) and the public ones
+    (public_data_dir). Only reads."""
+    ours = list_public(resolve_path(cfg["output_dir"]))
+    origins = trimmed_origins([f.path for f in ours], recordings, spans, exercises, cfg)
+    out = []
+    for f in ours:
+        rec = origins.get(f.path)
+        when = rec.start_time if rec and rec.start_time else f.recorded
+        out.append(PoolFile(f.path, "ours", f, recorder_of(rec) if rec else "?", when))
+    for f in list_public(resolve_path(cfg["public_data_dir"])):
+        out.append(PoolFile(f.path, "public", f, "Public", f.recorded))
+    return out
+
+
+def bin_files(bin_dir: Path, pool: List[PoolFile]) -> List[PoolFile]:
+    """The CSVs in a bin. Each is a copy of a pool file, so its details come from the pool
+    entry with the same name; a file with no match is read on its own (source 'unknown')."""
+    by_name = {p.name: p for p in pool}
+    out = []
+    for f in list_public(bin_dir):
+        src = by_name.get(f.path.name)
+        if src is not None:
+            out.append(PoolFile(f.path, src.source, src.info, src.who, src.when))
+        else:
+            out.append(PoolFile(f.path, "unknown", f, "?", f.recorded))
+    return out
+
+
+def place_in_bin(paths: List[Path], target: Path, other: Path) -> Tuple[int, List[str]]:
+    """Put files in the `target` bin: files from the `other` bin are moved, anything else is
+    copied (the source folders are never changed). A file can only be in one bin, so a copy
+    of it in `other` is removed. Returns (number placed, problems)."""
+    import shutil
+    target.mkdir(parents=True, exist_ok=True)
+    placed, problems = 0, []
+    for p in paths:
+        p = Path(p)
+        dest = target / p.name
+        try:
+            if p.resolve().parent == target.resolve():
+                continue
+            if p.resolve().parent == other.resolve():
+                os.replace(p, dest)
+            else:
+                shutil.copy2(p, dest)
+                twin = other / p.name
+                if twin.exists():
+                    twin.unlink()
+            placed += 1
+        except OSError as e:
+            problems.append(f"{p.name}: {e}")
+    return placed, problems
+
+
+def remove_from_bin(paths: List[Path], bin_dirs: List[Path],
+                    pool_names: set) -> Tuple[int, List[str]]:
+    """Take files out of a bin. Copies of pool files are deleted; a file that exists only in
+    the bin goes to the Trash instead, so nothing unique is lost. Only touches bin files."""
+    bins = {d.resolve() for d in bin_dirs}
+    removed, problems = 0, []
+    for p in paths:
+        p = Path(p)
+        if p.resolve().parent not in bins or not p.exists():
+            continue
+        try:
+            if p.name in pool_names:
+                p.unlink()
+            elif not move_to_trash(p):
+                problems.append(f"{p.name}: couldn't move it to the Trash, left in place")
+                continue
+            removed += 1
+        except OSError as e:
+            problems.append(f"{p.name}: {e}")
+    return removed, problems

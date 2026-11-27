@@ -74,4 +74,8 @@ Teammates pick up changes by re-running `pip install -r requirements.txt`.
 5) Compare the output of all models, how well do they classify data
 
 
-
+## Misc:
+- If you want to view how many of each exercise we have run the following command in the terminal (naming convention does have to be satisfied
+```
+ls *.csv | cut -d_ -f2 | sort | uniq -c | sort -rn
+```

@@ -14,3 +14,6 @@ __pycache__/
 results/
 cache/
 *.png
+
+manual_train/
+manual_test/

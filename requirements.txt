@@ -6,3 +6,4 @@ PySide6
 pyqtgraph
 scikit-learn
 pandas
+tsfel

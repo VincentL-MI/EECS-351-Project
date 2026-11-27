@@ -1,12 +1,13 @@
-# Recording Trimmer
+# Data Handler
 
 GUI for turning raw SensorLogger recordings (`data_raw_ours/<recording>/`) into
-labelled CSVs in the same format as `data_raw_public`.
+labelled CSVs in the same format as `data_raw_public`, viewing those CSVs, and hand-picking
+custom train/test sets. (Formerly `trim_tool.py`.)
 
 ```bash
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt    # PySide6 + pyqtgraph
-python aux_tooling/trim_tool.py
+python aux_tooling/data_handler.py
 ```
 
 ## Workflow
@@ -48,6 +49,28 @@ filter box matches initials too (type `KL`). A file whose title matches no recor
   offset, so gravity drops to about 0. Sharp cutoffs can cause ringing (Gibbs) near sudden
   changes.
 
+## Train/test split tab
+Builds custom training/test sets in `manual_train/` and `manual_test/` (`manual_train_dir` /
+`manual_test_dir` in the config) from both our trimmed CSVs (`data_formatted`) and the public
+CSVs (`data_raw_public`).
+- The left list shows every CSV with its **exercise**, **when it was recorded**, set/reps/weight
+  and **who recorded it** (`MM`, `KL`, ... from the source recording's folder name, or
+  `Public`). Hover a row for the full details. Narrow it with the **All / Ours / Public**
+  chips, the exercise dropdown, or the filter box (code, name, initials or a date like `24 Nov`).
+- **Drag** files into the Train or Test bin (⇧/⌘-click to drag several), or select them and use
+  **Add selected to Train/Test**. Dragging works between the bins too, and `.csv` files can be
+  dropped in from Finder/Explorer.
+- Bins hold **copies**; `data_formatted` and `data_raw_public` are never changed. A file can
+  only be in one bin: putting it in Test takes it out of Train. In the left list, files already
+  in a bin are dimmed and marked `in train` / `in test` (or hidden with **Hide files in a bin**).
+- To take files out, drag them back to the left list, press Delete, or use **Remove selected**
+  / **Clear…**. A bin file with no original elsewhere goes to the Trash instead of being deleted.
+- Each bin shows a breakdown by exercise, recorder and date, and the bar at the bottom warns
+  when an exercise is in Test but not in Train (or vice versa).
+- To train on the bins, set in `splits/data_split.json`:
+  `"data_dirs": ["manual_train", "manual_test"]` and `"test_groups": ["manual_test"]`.
+  (Both folders are git-ignored.)
+
 ## Output
 - **Watch data only**, like the public dataset: always built from `WristMotion.csv` (the
   Apple Watch motion stream). Phone sensors (Accelerometer, Gyroscope, Gravity,
@@ -85,7 +108,7 @@ filter box matches initials too (type `KL`). A file whose title matches no recor
   Saving under exactly the same name just asks to overwrite.
 
 ## Config files
-- `trim_tool_config.json` holds the raw/output folders, sample rate, gap limit and file-name
+- `data_handler_config.json` holds the raw/output folders, sample rate, gap limit and file-name
   template. **Change…** in the app updates `output_dir` here.
 - `exercises.json` holds the exercise names, shortcodes, `activityEncoded` values and aliases
   for auto-detection. Edit it, then click **Reload list**.
@@ -123,7 +146,7 @@ made the rest of a recording look flat. Off-scale peaks are noted in the plot ti
 If the project is inside an iCloud-synced folder (Desktop & Documents in iCloud Drive),
 iCloud keeps setting the Finder *hidden* flag on files inside `.venv`. Qt skips hidden
 plugin files, and when its macOS window plugin is hidden it aborts the whole process.
-`trim_tool.py` clears that flag on Qt's plugins right before starting, so it normally works,
+`data_handler.py` clears that flag on Qt's plugins right before starting, so it normally works,
 but iCloud re-applies it within seconds. The permanent fix is to stop iCloud syncing the
 venv. iCloud ignores names ending in `.nosync`:
 
@@ -133,3 +156,38 @@ mv .venv .venv.nosync && ln -s .venv.nosync .venv
 chflags -R nohidden .venv.nosync
 source .venv/bin/activate      # same command as before
 ```
+
+# Results Viewer
+
+GUI for looking at training runs (`results/<stamp>/`, written by `models/train_and_test.py`)
+and exporting them to PDF. Same look as the trimmer.
+
+```bash
+python aux_tooling/results_viewer.py                          # browse every run in results/
+python aux_tooling/results_viewer.py results/20261127_173315  # open one run directly
+```
+
+- **Runs** list (left): newest first, with each run's best accuracy. **Open folder…** accepts
+  either a folder of runs or a single run folder. The list refreshes while a training run is
+  still writing files.
+- The main view shows **Accuracy** (accuracy, macro/weighted F1 per model), **Data**
+  (train/test windows and per-class counts), **Run parameters** (everything in the
+  `data_split.json` block of `features_summary.txt`), then each model's confusion matrix
+  next to its classification report.
+- **Export PDF…** (Ctrl/Cmd+E) writes `<run>_report.pdf` into the run folder by default.
+  Page 1 has the accuracy summary first, then the parameters and data. After that comes one
+  page per model: the confusion matrix with its classification report table below it.
+- Headless export (no GUI):
+  `python aux_tooling/results_core.py results/<stamp> --pdf report.pdf`
+
+The output format has changed between runs, so missing files are fine:
+- No `<Model>.txt` (older runs): the matrix is still shown, and accuracy shows as "–".
+- Old `<Model>_<YYYYMMDD_HHMMSS>.png` names: each file is its own entry, labelled with its time.
+- Several `features_summary*.txt`: the newest is used.
+- New `Key: value` lines in the summary, or new keys in the config, show up as parameters
+  without any code change.
+- A report without an accuracy line: accuracy is rebuilt from recall × support and marked ≈.
+- Anything else (e.g. `features_cache.pkl`) is listed under the notes at the top.
+
+The confusion-matrix *counts* are only saved inside the PNGs. The numbers on disk are the
+classification reports (`<Model>.txt`).

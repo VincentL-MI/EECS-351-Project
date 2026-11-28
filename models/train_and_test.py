@@ -110,14 +110,14 @@ def train_test(j_cfg, stamp):
 def main() -> int:
     global w_s, ov
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    j_cfg = json.loads(Path("/Users/matthewmagro/Documents/Fall_26/EECS-351-Project/splits/data_split_manual.json").read_text())
+    j_cfg = json.loads(Path("/Users/matthewmagro/Documents/Fall_26/EECS-351-Project/splits/data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")
     
     load_split(j_cfg)
-    train_test(j_cfg, stamp) # [Claude] pass stamp
-
+    train_test(j_cfg, stamp)
+    
     if(plot_on):
         plt.show()
     return 0

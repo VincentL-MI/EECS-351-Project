@@ -4,7 +4,7 @@
     "data_dirs": ["manual_test", "manual_train"],
     "test_groups": ["manual_test"],
     "classes": ["30DBP", "PREC", "SBLP", "PULL"], 
-    "window_size": 300,
+    "window_size": 400,
     "overlap": 0.5,
     "calculate_features": true,
     "train_cols": ["wristMotion_rotationRateX", "wristMotion_rotationRateY", "wristMotion_rotationRateZ",

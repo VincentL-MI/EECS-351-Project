@@ -8,6 +8,7 @@ from sklearn.metrics import confusion_matrix
 from sklearn.metrics import classification_report, ConfusionMatrixDisplay
 from sklearn.feature_selection import VarianceThreshold
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.model_selection import GridSearchCV, StratifiedGroupKFold
 import matplotlib.pyplot as plt
 import numpy as np
 from pathlib import Path
@@ -15,13 +16,15 @@ from pathlib import Path
 class Model:
     scale = True
     model_name = "unamed"
+    best_params = None
 
-    def __init__(self, X_train, Y_train, X_test, Y_test, out_dir):
+    def __init__(self, X_train, Y_train, X_test, Y_test, out_dir, groups_train = None):
         self.out_dir = Path(out_dir)
         self.X_train = X_train
         self.Y_train = Y_train
         self.X_test = X_test
         self.Y_test = Y_test
+        self.groups_train = groups_train
 
     def disp_conf(self):
         disp = ConfusionMatrixDisplay.from_predictions(self.Y_test, self.y_pred, xticks_rotation=45)
@@ -31,6 +34,8 @@ class Model:
         fname_report = fname_base.with_suffix(".txt")
 
         with open(fname_report, "w") as f:
+            if self.best_params is not None:
+                print(f"Best Params: {self.best_params}\n", file=f)
             print(classification_report(self.Y_test, self.y_pred, zero_division=0), file=f)
 
         disp.ax_.set_title(self.model_name)
@@ -42,7 +47,7 @@ class Model:
         self.X_train = self.X_train.replace([np.inf, -np.inf], np.nan)
         self.X_test  = self.X_test.replace([np.inf, -np.inf], np.nan)
 
-        #If coloumns are execisvely blank remove them
+        #If columns are execisvely blank remove them
         blank_frac = self.X_train.isna().mean()
         keep = blank_frac[blank_frac <= 0.05].index
         self.X_train, self.X_test = self.X_train[keep], self.X_test[keep]
@@ -86,9 +91,26 @@ class KNN(Model):
     model_name = "KNN"
     def run(self):
             self.clean_features()
+            
+            # n_neighbors: how many neighbors to look at
+            # weights: uniform means all neighbors are weighed equally, distance means closer neighbors get higher weights
+            # metrics: different metrics to compute distance
+            # try uniform and distance weights against each neighbor parameter
+            params = {
+                "n_neighbors": [3, 5, 7, 9, 11],
+                "weights": ["uniform", "distance"],
+                "metric": ["euclidean", "manhattan"]
+            }
+            
+            # Test all combinations by doing N-fold splits of training data
+            # Trains on N-1 folds and tests on Nth fold and averages accuracy - retains highest accuracy
+            # StratifiedGroupKFold keeps overlapping windows from the same file together and every fold has data on all exercises 
+            cv = StratifiedGroupKFold(n_splits=5)
+            knn = GridSearchCV(KNeighborsClassifier(), params, cv=cv, scoring="f1_macro", n_jobs=-1)
     
-            knn = KNeighborsClassifier()
-            knn.fit(self.X_train, self.Y_train)
+            # knn = KNeighborsClassifier()
+            knn.fit(self.X_train, self.Y_train, groups=self.groups_train)
+            self.best_params = knn.best_params_
             self.y_pred = knn.predict(self.X_test)
 
             self.disp_conf()

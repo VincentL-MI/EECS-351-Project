@@ -36,7 +36,7 @@ def load_split(j_cfg):
                 check_tag(file, train_files, classes)
 
 def extract(files, t_cfg, j_cfg):
-    windows, labels = [], []
+    windows, labels, groups = [], [], []
 
     for f in files:
         data = pd.read_csv(f)[list(j_cfg.get("train_cols", []))].dropna()
@@ -48,8 +48,9 @@ def extract(files, t_cfg, j_cfg):
                 overlap=ov, verbose=0) #tsfel overlap is a fraction (0-1)
         windows.append(X_f)
         labels += [file_label(f)] * len(X_f)
+        groups += [f.name.split("_")[0]] * len(X_f) # group by recording session/date
 
-    return pd.concat(windows, ignore_index=True), labels
+    return pd.concat(windows, ignore_index=True), labels, groups
 
 def train_test(j_cfg, stamp):
     t_cfg = tsfel.get_features_by_domain()
@@ -71,11 +72,11 @@ def train_test(j_cfg, stamp):
     params = lambda c: {k: v for k, v in c.items() if k not in skip}
     recalc = j_cfg.get("calculate_features", True) or not cache.exists()
     if recalc:
-        X_train, Y_train = extract(train_files, t_cfg, j_cfg)
-        X_test, Y_test = extract(test_files, t_cfg, j_cfg)
-        pd.to_pickle((X_train, Y_train, X_test, Y_test, j_cfg), cache)
+        X_train, Y_train, groups_train = extract(train_files, t_cfg, j_cfg)
+        X_test, Y_test, groups_test = extract(test_files, t_cfg, j_cfg)
+        pd.to_pickle((X_train, Y_train, groups_train, X_test, Y_test, groups_test, j_cfg), cache)
     else:
-        X_train, Y_train, X_test, Y_test, c_cfg = pd.read_pickle(cache)
+        X_train, Y_train, groups_train, X_test, Y_test, groups_test, c_cfg = pd.read_pickle(cache)
         if params(c_cfg) != params(j_cfg):
             print("WARNING: cached features were built with different data_split.json params - set calculate_features to true")
     with open(run_dir / "features_summary.txt", "w") as f:
@@ -93,7 +94,7 @@ def train_test(j_cfg, stamp):
             tree = Tree(X_train, Y_train, X_test, Y_test, run_dir)
             tree.run(15)
         elif(m == "knn"):
-            knn = KNN(X_train, Y_train, X_test, Y_test, run_dir)
+            knn = KNN(X_train, Y_train, X_test, Y_test, run_dir, groups_train)
             knn.run()
         elif(m == "bayes"):
             bayes = Bayes(X_train, Y_train, X_test, Y_test, run_dir)
@@ -110,7 +111,7 @@ def train_test(j_cfg, stamp):
 def main() -> int:
     global w_s, ov
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    j_cfg = json.loads(Path("/Users/matthewmagro/Documents/Fall_26/EECS-351-Project/splits/data_split.json").read_text())
+    j_cfg = json.loads(Path("/Users/katrinalin/umich/eecs351/EECS-351-Project/splits/data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")

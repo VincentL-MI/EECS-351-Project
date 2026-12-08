@@ -59,7 +59,7 @@ def compute_correlations(windows_repeated, X_f):
     return X_f
 
 def compute_prominant_freq(windows_repeated, X_f):
-    sensor_col_names = ["rotationRate", "gravity", "acceleration", "quaternion"]
+    sensor_col_names = ["rotationRate", "gravity", "acceleration"] #, "quaternion"]
     for id, win in enumerate(windows_repeated):
         for s in sensor_col_names:
             columns = [f"wristMotion_{s}X", f"wristMotion_{s}Y", f"wristMotion_{s}Z"]

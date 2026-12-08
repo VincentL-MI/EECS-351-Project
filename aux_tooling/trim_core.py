@@ -32,6 +32,8 @@ DEFAULT_CONFIG = {
     "public_data_dir": "data_raw_public",
     "manual_train_dir": "manual_train",
     "manual_test_dir": "manual_test",
+    "phone_mode": False,
+    "phone_output_dir": "data_formatted_phone",
 }
 
 # Column layout of the CSVs in data_raw_public. Exports follow it exactly.
@@ -53,6 +55,41 @@ def is_watch_sensor(stem: str) -> bool:
     The public dataset is watch-only, so only watch streams may ever be exported."""
     s = stem.lower()
     return s == "wristmotion" or s.startswith("watch") or s == "heartrate"
+
+
+# ------------------------------------------------------------------- phone mode
+# A phone worn on the wrist records the same CoreMotion device-motion quantities as the
+# watch's WristMotion stream, but SensorLogger splits them over four files. Phone mode
+# merges them into one virtual stream, PhoneWristMotion, with WristMotion's column names
+# and units, so the exported CSVs have exactly the same columns as the watch ones.
+PHONE_MOTION_STEM = "PhoneWristMotion"
+PHONE_MOTION_SOURCES = ("Gyroscope", "Gravity", "Accelerometer", "Orientation")
+STANDARD_GRAVITY = 9.80665
+
+
+def is_exportable(stem: str) -> bool:
+    """Watch streams, plus the merged phone stream (phone mode)."""
+    return is_watch_sensor(stem) or stem.lower() == PHONE_MOTION_STEM.lower()
+
+
+def is_phone_motion(path: Path) -> bool:
+    return path.stem.lower() == PHONE_MOTION_STEM.lower()
+
+
+def export_sensor(cfg: dict) -> str:
+    """The stream exports are built from in the current mode."""
+    return PHONE_MOTION_STEM if cfg.get("phone_mode") else cfg["export_sensor"]
+
+
+def output_dir_key(cfg: dict) -> str:
+    """Config key of the export folder in the current mode. Phone CSVs get their own folder
+    so they're never mixed into the watch training data by accident."""
+    return "phone_output_dir" if cfg.get("phone_mode") else "output_dir"
+
+
+def output_dir(cfg: dict) -> Path:
+    key = output_dir_key(cfg)
+    return resolve_path(cfg.get(key) or DEFAULT_CONFIG[key])
 
 
 # Files in a recording folder that are not plottable sensor streams.
@@ -149,7 +186,12 @@ class Recording:
 
     def export_source(self, sensor: str) -> Optional[Path]:
         """The CSV exports are built from (matched case-insensitively), or None if it's
-        missing or has no data rows."""
+        missing or has no data rows. For the merged phone stream this is a virtual path
+        (the file doesn't exist; load_sensor builds it from the phone CSVs)."""
+        if sensor.lower() == PHONE_MOTION_STEM.lower():
+            if all(self.export_source(s) is not None for s in PHONE_MOTION_SOURCES):
+                return self.path / f"{PHONE_MOTION_STEM}.csv"
+            return None
         for f in self._csv_files():
             if f.stem.lower() == sensor.lower() and has_data_rows(f):
                 return f
@@ -157,11 +199,17 @@ class Recording:
 
     def sensor_files(self, first: str = "WristMotion") -> List[Path]:
         """Every CSV in the folder with at least one data row (whatever sensors the
-        recording happens to have), the export sensor first, then alphabetical."""
+        recording happens to have), the export sensor first, then alphabetical. With
+        first=PhoneWristMotion, the merged phone stream is listed first if it can be built."""
         skip = {n.lower() for n in NON_SENSOR_FILES}
         files = [f for f in self._csv_files()
                  if f.stem.lower() not in skip and has_data_rows(f)]
-        return sorted(files, key=lambda f: (f.stem.lower() != first.lower(), f.stem.lower()))
+        files = sorted(files, key=lambda f: (f.stem.lower() != first.lower(), f.stem.lower()))
+        if first.lower() == PHONE_MOTION_STEM.lower():
+            merged = self.export_source(PHONE_MOTION_STEM)
+            if merged is not None:
+                files.insert(0, merged)
+        return files
 
     def guess_labels(self, exercises: List[Exercise]) -> Dict[str, object]:
         """Best-effort guess of exercise/reps/set from the folder name, e.g.
@@ -304,7 +352,10 @@ def _epoch_ns(folder: Path) -> Optional[float]:
 def load_sensor(path: Path) -> SensorData:
     """Load any SensorLogger-style CSV. Time comes from 'seconds_elapsed', or failing
     that from a 'time' column (relative to the recording epoch in Metadata.csv so it
-    lines up with the other sensors). Every other column that holds numbers is kept."""
+    lines up with the other sensors). Every other column that holds numbers is kept.
+    The virtual PhoneWristMotion.csv is built from the phone CSVs (load_phone_motion)."""
+    if is_phone_motion(path) and not path.exists():
+        return load_phone_motion(path.parent)
     with open(path, newline="", encoding="utf-8-sig", errors="replace") as fh:
         header = next(csv.reader(fh), None)
     if not header:
@@ -349,6 +400,87 @@ def load_sensor(path: Path) -> SensorData:
     order = np.argsort(t, kind="stable")
     t, uniq = np.unique(t[order], return_index=True)
     return SensorData(path, t, [header[i] for i in keep], vals[order][uniq])
+
+
+def _pick(sd: SensorData, *names: str) -> np.ndarray:
+    """Column by name, ignoring case."""
+    lower = [c.lower() for c in sd.columns]
+    for n in names:
+        if n.lower() in lower:
+            return sd.column(sd.columns[lower.index(n.lower())])
+    raise ValueError(f"{sd.path.name} has no {' / '.join(names)} column")
+
+
+def _on_grid(sd: SensorData, col: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """col (sampled at sd.t) on the time base t. The phone streams normally share
+    timestamps exactly; otherwise interpolate (NaN outside sd's span)."""
+    if len(sd.t) == len(t) and np.allclose(sd.t, t):
+        return col
+    ok = np.isfinite(col)
+    if ok.sum() < 2:
+        return np.full(len(t), np.nan)
+    return np.interp(t, sd.t[ok], col[ok], left=np.nan, right=np.nan)
+
+
+def gravity_from_quaternion(q: np.ndarray) -> np.ndarray:
+    """Unit gravity direction in the device frame implied by attitude quaternions (w, x, y,
+    z), in CoreMotion's convention (world z up, gravity = (0, 0, -1) when lying face up)."""
+    w, x, y, z = q.T
+    return -np.column_stack([2 * (x * z - w * y), 2 * (y * z + w * x),
+                             1 - 2 * (x * x + y * y)])
+
+
+def load_phone_motion(folder: Path) -> SensorData:
+    """Merge a phone recording's Gyroscope, Gravity, Accelerometer and Orientation CSVs into
+    one stream laid out like the watch's WristMotion.csv:
+
+      rotationRateX/Y/Z   <- Gyroscope x/y/z            (rad/s, unchanged)
+      gravityX/Y/Z        <- Gravity x/y/z              (m/s^2 -> g)
+      accelerationX/Y/Z   <- Accelerometer x/y/z        (gravity-free user accel, m/s^2 -> g)
+      quaternionW/X/Y/Z   <- Orientation qw/qx/qy/qz
+      pitch, roll, yaw    <- Orientation (radians, unchanged)
+
+    On iOS (SensorLogger, standardisation off) all four come from the same CoreMotion
+    device-motion sample as the watch's WristMotion, so the axes and signs already match;
+    SensorLogger only scales acceleration and gravity by 9.80665 to m/s^2. Both corrections
+    are worked out from the data rather than assumed: the unit from |gravity| (~9.8 vs ~1),
+    and the sign by checking gravity against the attitude quaternion (flipped if they
+    disagree, e.g. Android's opposite accelerometer convention)."""
+    rec = Recording(folder, read_metadata(folder))
+    src = {}
+    for name in PHONE_MOTION_SOURCES:
+        p = rec.export_source(name)
+        if p is None:
+            raise ValueError(f"Phone mode needs {name}.csv with data in {folder.name}")
+        src[name] = load_sensor(p)
+    gyro, grav, acc, ori = (src[n] for n in PHONE_MOTION_SOURCES)
+    t = gyro.t
+
+    def vec(sd: SensorData) -> np.ndarray:
+        return np.column_stack([_on_grid(sd, _pick(sd, a), t) for a in "xyz"])
+
+    rot, g, a = vec(gyro), vec(grav), vec(acc)
+    q = np.column_stack([_on_grid(ori, _pick(ori, "qw", "quaternionW"), t),
+                         _on_grid(ori, _pick(ori, "qx", "quaternionX"), t),
+                         _on_grid(ori, _pick(ori, "qy", "quaternionY"), t),
+                         _on_grid(ori, _pick(ori, "qz", "quaternionZ"), t)])
+
+    g_mag = np.nanmedian(np.linalg.norm(g, axis=1))
+    if np.isfinite(g_mag) and g_mag > 3:          # m/s^2 -> g (WristMotion is in g)
+        g, a = g / STANDARD_GRAVITY, a / STANDARD_GRAVITY
+    agree = np.nansum(g * gravity_from_quaternion(q), axis=1)
+    if np.nanmedian(agree) < 0:                   # opposite sign convention
+        g, a = -g, -a
+
+    cols = [*WRIST_FIELDS]
+    values = [rot, g, a, q]
+    for angle in ("pitch", "roll", "yaw"):
+        try:
+            values.append(_on_grid(ori, _pick(ori, angle), t)[:, None])
+            cols.append(angle)
+        except ValueError:
+            pass
+    return SensorData(folder / f"{PHONE_MOTION_STEM}.csv", t, cols, np.hstack(values))
 
 
 def group_columns(columns: List[str]) -> List[Tuple[str, List[str]]]:
@@ -460,8 +592,9 @@ def resample(src: SensorData, start_s: float, end_s: float, hz: float,
 
 
 def build_export_rows(req: ExportRequest, wrist: SensorData, cfg: dict) -> List[List[str]]:
-    if not is_watch_sensor(wrist.path.stem):
-        raise ValueError(f"{wrist.path.name} is phone data; only watch data can be exported")
+    if not is_exportable(wrist.path.stem):
+        raise ValueError(f"{wrist.path.name} is a raw phone stream; only watch data or the "
+                         f"merged {PHONE_MOTION_STEM} stream (phone mode) can be exported")
     sub, missing = export_matrix(wrist)
     if len(missing) == len(WRIST_FIELDS):
         raise ValueError(f"{wrist.path.name} has none of the data-stream columns")
@@ -533,10 +666,10 @@ def format_issues(req: ExportRequest, wrist: Optional[SensorData],
     and empty weight/set/reps cells are allowed."""
     if wrist is None or req.end_s <= req.start_s:
         return []
-    if not is_watch_sensor(wrist.path.stem):
-        return [("error", f"{wrist.path.name} is phone data. The public dataset is watch-only, "
-                 "so set export_sensor in data_handler_config.json to a watch stream "
-                 "(WristMotion).")]
+    if not is_exportable(wrist.path.stem):
+        return [("error", f"{wrist.path.name} is a raw phone stream. Set export_sensor in "
+                 "data_handler_config.json to a watch stream (WristMotion), or turn on phone "
+                 "mode to export the merged phone stream.")]
     rows, total, per_col, missing = blank_sensor_cells(wrist, req.start_s, req.end_s, cfg)
     if len(missing) == len(WRIST_FIELDS):
         return [("error", f"{wrist.path.name} has none of the {len(WRIST_FIELDS)} "
@@ -555,7 +688,8 @@ def format_issues(req: ExportRequest, wrist: Optional[SensorData],
             where = ", ".join(f"{c} ({n:,})" for c, n in per_col.items())
         share = "<0.1%" if rows / total < 0.001 else f"{rows / total:.1%}"
         issues.append(("warn", f"{rows:,} of {total:,} rows ({share}) will have empty "
-                       f"sensor values in {where}: the trim covers time with no watch data or "
+                       f"sensor values in {where}: the trim covers time with no "
+                       f"{'phone' if is_phone_motion(wrist.path) else 'watch'} data or "
                        f"a gap longer than {cfg['max_gap_s']} s."))
     return issues
 
@@ -630,6 +764,8 @@ def recording_span(rec: Recording, sensor: str) -> Optional[Tuple[datetime, date
     src = rec.export_source(sensor)
     if start is None or src is None:
         return None
+    if is_phone_motion(src):  # virtual: the merged stream is on the Gyroscope time base
+        src = rec.export_source(PHONE_MOTION_SOURCES[0])
     try:
         with open(src, newline="", encoding="utf-8-sig", errors="replace") as fh:
             header = [h.strip().lower() for h in next(csv.reader(fh))]

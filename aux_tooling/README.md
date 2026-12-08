@@ -25,6 +25,37 @@ python aux_tooling/data_handler.py
    with no watch data, or a gap in it). Empty weight/set/reps cells don't count.
 6. **Save trimmed CSV** (Ctrl/Cmd+S). If the data-stream check has a warning you'll be asked to confirm.
 
+## Phone mode (phone worn on the wrist)
+For recordings where the phone was strapped to the wrist, switch **Source** (top of the
+Recordings panel) from **Watch** to **Phone on wrist**. The choice is saved in the config
+(`phone_mode`).
+- The phone's `Gyroscope`, `Gravity`, `Accelerometer` and `Orientation` CSVs are merged into one
+  stream, **PhoneWristMotion**, with exactly the same columns and units as `WristMotion.csv`.
+  It's first in the Sensor dropdown and is what gets exported, so the saved CSVs have the same
+  `secondsElapsed, wristMotion_* (13), weight, set, reps, activity, activityEncoded` layout as the
+  watch ones.
+
+  | wristMotion column | from | conversion |
+  |---|---|---|
+  | `rotationRateX/Y/Z` | `Gyroscope.csv` x/y/z | none (rad/s) |
+  | `gravityX/Y/Z` | `Gravity.csv` x/y/z | m/s² → g (÷ 9.80665) |
+  | `accelerationX/Y/Z` | `Accelerometer.csv` x/y/z (gravity already removed) | m/s² → g |
+  | `quaternionW/X/Y/Z` | `Orientation.csv` qw/qx/qy/qz | none |
+
+  On iOS both devices report CoreMotion device motion, so axes and signs already match the
+  watch. SensorLogger only rescales acceleration and gravity to m/s². The unit is detected from
+  |gravity|, and the sign is checked against the quaternion, so it isn't just assumed.
+  Checked on our recordings: |gravity| = 1 g, and gravity + acceleration equals the raw phone
+  accelerometer (`AccelerometerUncalibrated.csv`) to within 0.01 g.
+- Phone CSVs are saved to **`data_formatted_phone/`** (`phone_output_dir`), so they never mix
+  with the watch training data unless you choose to. To train on them, add that folder to
+  `data_dirs` in `configs/data_split.json`. The file names follow the same template.
+- Recordings without all four phone files are marked **no phone** (view only).
+- The Viewer tab's **Our trimmed** source follows the mode. The Train/test split tab stays on
+  the watch CSVs.
+- The axes are the phone's, not the watch's. A phone strapped on differently will have
+  different gravity/quaternion values for the same pose.
+
 ## Viewer tab (read-only)
 The **Viewer (read-only)** tab shows either the **Public** CSVs (`data_raw_public`,
 `public_data_dir` in the config) or **Our trimmed** CSVs (the output folder). Both use the
@@ -72,11 +103,11 @@ CSVs (`data_raw_public`).
   (Both folders are git-ignored.)
 
 ## Output
-- **Watch data only**, like the public dataset: always built from `WristMotion.csv` (the
-  Apple Watch motion stream). Phone sensors (Accelerometer, Gyroscope, Gravity,
-  Orientation, Magnetometer, ...) can be viewed but are never written to the CSV. The
-  dropdown labels each file *watch* or *phone*. Exporting from a phone stream is refused
-  even if `export_sensor` in the config is changed.
+- In Watch mode (the default), output is **watch data only**, like the public dataset: built
+  from `WristMotion.csv` (the Apple Watch motion stream). Raw phone sensors (Accelerometer,
+  Gyroscope, Gravity, Orientation, Magnetometer, ...) can be viewed but are never exported
+  directly. The dropdown labels each file *watch* or *phone*. The only phone export is the merged
+  PhoneWristMotion stream in [phone mode](#phone-mode-phone-worn-on-the-wrist).
 - Recordings can contain any set of sensor files. Only the 13 output fields matter. They're
   matched by name, regardless of column order, extra columns, case, `snake_case` or a
   `wristMotion_` prefix. A field that's missing is written as an empty column and flagged

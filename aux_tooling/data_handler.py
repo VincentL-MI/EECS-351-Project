@@ -1071,6 +1071,8 @@ class PublicTab(QWidget):
 
     # -- source / list
     def folder(self) -> Path:
+        if self.source == "trimmed":  # follows the watch/phone mode of the Trim tab
+            return tc.output_dir(self.win.cfg)
         _, key, default = self.SOURCES[self.source]
         return tc.resolve_path(self.win.cfg.get(key, default))
 
@@ -1093,7 +1095,10 @@ class PublicTab(QWidget):
 
     def reload(self) -> None:
         folder = self.folder()
-        self.heading.setText(self.SOURCES[self.source][0])
+        heading = self.SOURCES[self.source][0]
+        if self.source == "trimmed" and self.win.cfg.get("phone_mode"):
+            heading += " (phone)"
+        self.heading.setText(heading)
         self.dir_label.setText(tc.to_config_path(folder))
         cur = self.list.currentItem()
         prev = cur.data(Qt.UserRole).path if cur is not None else None
@@ -1822,6 +1827,31 @@ class MainWindow(QMainWindow):
     def _build_left(self) -> QWidget:
         panel = Panel()
         panel.setMinimumWidth(220)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        mode_row.addWidget(label("Source", "muted"))
+        self.mode_group = QButtonGroup(self)
+        self.mode_btns = {}
+        for phone, text, tip in (
+                (False, "Watch", "Export the Apple Watch WristMotion stream."),
+                (True, "Phone on wrist",
+                 "Export the phone's motion sensors (Gyroscope, Gravity, Accelerometer, "
+                 "Orientation) merged into the same wristMotion_* columns and units as the "
+                 "watch, for recordings where the phone was strapped to the wrist. Saved to "
+                 "phone_output_dir so they don't mix with the watch CSVs.")):
+            b = QToolButton()
+            b.setObjectName("chip")
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, on=phone: self._set_phone_mode(on))
+            self.mode_group.addButton(b)
+            self.mode_btns[phone] = b
+            mode_row.addWidget(b)
+        mode_row.addStretch(1)
+        self.mode_btns[self._phone_mode()].setChecked(True)
+        panel.lay.addLayout(mode_row)
         head = QHBoxLayout()
         head.addWidget(label("Recordings", "h1"))
         head.addStretch(1)
@@ -2027,6 +2057,48 @@ class MainWindow(QMainWindow):
         s.setButtonSymbols(QAbstractSpinBox.UpDownArrows)
         return s
 
+    # ------------------------------------------------------------------ phone mode
+    def _phone_mode(self) -> bool:
+        return bool(self.cfg.get("phone_mode"))
+
+    def _no_source_text(self) -> str:
+        if self._phone_mode():
+            return ("This recording has no phone motion data (it needs "
+                    f"{', '.join(tc.PHONE_MOTION_SOURCES)})")
+        return (f"This recording has no {self.cfg['export_sensor']} data "
+                "(the watch didn't record)")
+
+    def _set_phone_mode(self, on: bool) -> None:
+        """Switch the export source between the watch and the wrist-worn phone. The choice
+        is saved in the config. Trims are reset (the two streams cover different spans);
+        exercise/reps/set/weight are kept."""
+        self.mode_btns[on].setChecked(True)
+        if self._phone_mode() == on:
+            return
+        self._stash_form()
+        prev = self.rec.name if self.rec else None
+        self.cfg["phone_mode"] = on
+        tc.save_config(self.cfg)
+        for st in self._form_state.values():
+            st.pop("region", None)
+        self.rec = None
+        self.reload_recordings()
+        for i in range(self.rec_list.count()):
+            item = self.rec_list.item(i)
+            if item.data(Qt.UserRole).name == prev:
+                if self.rec_list.currentRow() == i:
+                    self._recording_selected(item)
+                else:
+                    self.rec_list.setCurrentRow(i)
+                break
+        if on:
+            n = sum(self._has_source.values())
+            self.statusBar().showMessage(
+                f"Phone mode: {n} of {len(self.recordings)} recordings have phone motion data. "
+                f"Exports go to {tc.to_config_path(tc.output_dir(self.cfg))}", 8000)
+        else:
+            self.statusBar().showMessage("Watch mode: exporting WristMotion", 5000)
+
     # ------------------------------------------------------------------ data
     def reload_exercises(self) -> None:
         current = self.ex_combo.currentData()
@@ -2050,7 +2122,7 @@ class MainWindow(QMainWindow):
         raw = tc.resolve_path(self.cfg["raw_data_dir"])
         self.raw_dir_label.setText(tc.to_config_path(raw))
         self.recordings = tc.list_recordings(raw)
-        sensor = self.cfg["export_sensor"]
+        sensor = tc.export_sensor(self.cfg)
         prev = self.rec.name if self.rec else None
         self.rec_list.blockSignals(True)
         self.rec_list.clear()
@@ -2086,7 +2158,7 @@ class MainWindow(QMainWindow):
         elif saved > 1:
             badge, col = f"⚠ saved ×{saved}", WARN
         elif no_watch:
-            badge, col = "no watch", WARN
+            badge, col = ("no phone" if self._phone_mode() else "no watch"), WARN
         return title, when, badge, col, no_watch
 
     # ------------------------------------------------------------------ saved files
@@ -2094,7 +2166,7 @@ class MainWindow(QMainWindow):
         """Re-read the output folder and work out which recordings already have CSVs
         there (from their titles). Runs at startup, after saves, on Rescan, when the
         output folder changes, and automatically when files appear/disappear on disk."""
-        out_dir = tc.resolve_path(self.cfg["output_dir"])
+        out_dir = tc.output_dir(self.cfg)
         self._watch_output(out_dir)
         try:
             files = tc.scan_saved(out_dir, self.cfg)
@@ -2102,13 +2174,12 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, KeyError) as e:
             self._exports = {}
             self.statusBar().showMessage(f"Couldn't scan {out_dir}: {e}", 8000)
-        sensor = self.cfg["export_sensor"]
         for i in range(self.rec_list.count()):
             item = self.rec_list.item(i)
             r = item.data(Qt.UserRole)
             tip = r.name
             if not self._has_source.get(r.name):
-                tip += f"\nNo {sensor} data (the watch didn't record): view only."
+                tip += "\n" + self._no_source_text() + ": view only."
             saved = self._exports.get(r.name, [])
             if saved:
                 tip += f"\n\nIn {tc.to_config_path(out_dir)}:\n" + "\n".join(
@@ -2144,14 +2215,17 @@ class MainWindow(QMainWindow):
             return
         self.result_label.setText("")
         self.rec = item.data(Qt.UserRole)
-        files = self.rec.sensor_files(first=self.cfg["export_sensor"])
+        export_stem = tc.export_sensor(self.cfg)
+        files = self.rec.sensor_files(first=export_stem)
         self._updating = True
         self.sensor_combo.clear()
-        export_stem = self.cfg["export_sensor"].lower()
         for f in files:
-            kind = "watch" if tc.is_watch_sensor(f.stem) else "phone"
-            if f.stem.lower() == export_stem and kind == "watch":
-                kind = "watch · exported"
+            if tc.is_phone_motion(f):
+                kind = "phone → wrist format · exported"
+            else:
+                kind = "watch" if tc.is_watch_sensor(f.stem) else "phone"
+                if f.stem.lower() == export_stem.lower() and kind == "watch":
+                    kind = "watch · exported"
             self.sensor_combo.addItem(f"{f.stem}   ({kind})", str(f))
         self._updating = False
         meta = self.rec.metadata
@@ -2161,7 +2235,7 @@ class MainWindow(QMainWindow):
         self.info_label.setText("  ·  ".join(bits))
 
         # Trim bounds come from the export source so the selection is what gets saved.
-        src = self.rec.export_source(self.cfg["export_sensor"])
+        src = self.rec.export_source(export_stem)
         self.export_src = src
         self.export_data = None
         if src is not None:
@@ -2196,7 +2270,12 @@ class MainWindow(QMainWindow):
         if not path_str:
             return
         path = Path(path_str)
-        self.viewing_label.setText(f"Viewing:  {tc.to_config_path(path)}")
+        if tc.is_phone_motion(path):
+            self.viewing_label.setText(
+                f"Viewing:  {tc.to_config_path(path.parent)}/  "
+                f"{' + '.join(tc.PHONE_MOTION_SOURCES)}  →  wristMotion format (g, rad/s)")
+        else:
+            self.viewing_label.setText(f"Viewing:  {tc.to_config_path(path)}")
         self.viewing_label.setToolTip(str(path))
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -2354,10 +2433,10 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_export_panel(self) -> None:
-        out_dir = tc.resolve_path(self.cfg["output_dir"])
+        out_dir = tc.output_dir(self.cfg)
         self.out_label.setText(breakable(tc.to_config_path(out_dir)))
         self.out_label.setToolTip(str(out_dir))
-        sensor = self.cfg["export_sensor"]
+        sensor = tc.export_sensor(self.cfg)
         problem = None
         if self.rec is None:
             problem = "Select a recording."
@@ -2365,10 +2444,24 @@ class MainWindow(QMainWindow):
         else:
             src = self.export_src
             if src is None:
-                self.source_label.setText(
-                    breakable(f"{tc.to_config_path(self.rec.path)}/{sensor}.csv"))
-                problem = (f"This recording has no {sensor} data (the watch didn't record), "
-                           "so it can be viewed but not exported.")
+                if self._phone_mode():
+                    self.source_label.setText(breakable(
+                        f"{tc.to_config_path(self.rec.path)}/"
+                        f"{{{','.join(tc.PHONE_MOTION_SOURCES)}}}.csv"))
+                else:
+                    self.source_label.setText(
+                        breakable(f"{tc.to_config_path(self.rec.path)}/{sensor}.csv"))
+                problem = (f"{self._no_source_text()}, so it can be viewed but not exported."
+                           + (" Switch Source to Watch to export the watch data."
+                              if self._phone_mode() and self.rec.export_source(
+                                  self.cfg["export_sensor"]) else ""))
+            elif tc.is_phone_motion(src):
+                self.source_label.setText(breakable(
+                    f"{tc.to_config_path(src.parent)}/"
+                    f"{{{','.join(tc.PHONE_MOTION_SOURCES)}}}.csv")
+                    + f"<br><span style='color:{TEXT_3}'>merged into the wristMotion_* "
+                    "columns (acceleration & gravity m/s² → g)</span>")
+                self.source_label.setToolTip(str(src.parent))
             else:
                 self.source_label.setText(breakable(tc.to_config_path(src)))
                 self.source_label.setToolTip(str(src))
@@ -2472,7 +2565,7 @@ class MainWindow(QMainWindow):
             box.setDefaultButton(QMessageBox.Cancel)
             if box.exec() != QMessageBox.Save:
                 return
-        out_dir = tc.resolve_path(self.cfg["output_dir"])
+        out_dir = tc.output_dir(self.cfg)
         name = tc.build_filename(req, self.cfg)
         out_path = out_dir / name
         self.rescan_saved()  # catch files added/removed outside the app since last scan
@@ -2532,14 +2625,16 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ folders
     def _choose_out_dir(self) -> None:
+        key = tc.output_dir_key(self.cfg)
+        what = "phone" if self._phone_mode() else "trimmed"
         d = QFileDialog.getExistingDirectory(
-            self, "Save trimmed CSVs to", str(tc.resolve_path(self.cfg["output_dir"])))
+            self, f"Save {what} CSVs to", str(tc.output_dir(self.cfg)))
         if d:
-            self.cfg["output_dir"] = tc.to_config_path(Path(d))
+            self.cfg[key] = tc.to_config_path(Path(d))
             tc.save_config(self.cfg)
             self.rescan_saved()
-            self.statusBar().showMessage(f"Output folder set to {self.cfg['output_dir']} "
-                                         "(saved to config)", 6000)
+            self.statusBar().showMessage(f"Output folder set to {self.cfg[key]} "
+                                         f"({key}, saved to config)", 6000)
 
     def _choose_raw_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(
@@ -2551,7 +2646,7 @@ class MainWindow(QMainWindow):
             self.reload_recordings()
 
     def _open_out_dir(self) -> None:
-        d = tc.resolve_path(self.cfg["output_dir"])
+        d = tc.output_dir(self.cfg)
         d.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 

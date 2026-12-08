@@ -4,7 +4,7 @@
     "data_dirs": ["data_raw_public", "data_formatted"],
     "test_groups": ["data_formatted"],
     "classes": ["30DBP", "PREC", "SBLP", "PULL", "SACLR", "SAOCTE"], 
-    "window_size": 400,
+    "window_size": 300,
     "overlap": 0.5,
     "calculate_features": true,
     "compute_additional_features": true,

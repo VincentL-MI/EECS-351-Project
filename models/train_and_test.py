@@ -111,7 +111,9 @@ def train_test(j_cfg, stamp):
 def main() -> int:
     global w_s, ov
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    j_cfg = json.loads(Path("/Users/katrinalin/umich/eecs351/EECS-351-Project/splits/data_split.json").read_text())
+
+    root = Path(__file__).resolve().parent.parent
+    j_cfg = json.loads((root / "splits/data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")

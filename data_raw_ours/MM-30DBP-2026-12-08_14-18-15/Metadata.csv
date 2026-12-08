@@ -1,0 +1,2 @@
+version,device name,recording epoch time,recording time,recording timezone,platform,appVersion,device id,sensors,sampleRateMs,standardisation
+4,Watch6.12,1796739495600,2026-12-08_14-18-15,America/New_York,watchos,1.69,92C09A4B-0086-4F46-B2F0-9E0F976A92BA,WatchAccelerometerUncalibrated|WatchBarometer|WatchMagnetometer|WatchCompass|HeartRate|WatchLocation|WristMotion,0|0|0|0|0|0|0,false

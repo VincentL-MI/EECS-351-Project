@@ -12,7 +12,5 @@
     "cutoff": 7,
     "train_cols": ["wristMotion_rotationRateX", "wristMotion_rotationRateY", "wristMotion_rotationRateZ",
     "wristMotion_gravityX", "wristMotion_gravityY", "wristMotion_gravityZ",
-    "wristMotion_accelerationX", "wristMotion_accelerationY", "wristMotion_accelerationZ",
-    "wristMotion_quaternionW", "wristMotion_quaternionX", "wristMotion_quaternionY",
-    "wristMotion_quaternionZ"]
+    "wristMotion_accelerationX", "wristMotion_accelerationY", "wristMotion_accelerationZ"]
 }

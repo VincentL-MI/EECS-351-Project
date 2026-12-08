@@ -1,0 +1,42 @@
+{
+  "mean": [
+    0.004336769692599773,
+    -0.01134166307747364,
+    -0.018213199451565742,
+    -0.411641925573349,
+    0.06220412626862526,
+    -0.1102144718170166,
+    0.013373414054512978,
+    0.007519274018704891,
+    0.0059530725702643394
+  ],
+  "std": [
+    0.7078062891960144,
+    0.6048973202705383,
+    0.7962517142295837,
+    1.1346251964569092,
+    0.9929731488227844,
+    0.7444811463356018,
+    0.17749734222888947,
+    0.2262730896472931,
+    0.206857830286026
+  ],
+  "classes": [
+    "30DBP",
+    "IDBC",
+    "PULL",
+    "SAOCTE",
+    "SBLP"
+  ],
+  "channels": [
+    "wristMotion_rotationRateX",
+    "wristMotion_rotationRateY",
+    "wristMotion_rotationRateZ",
+    "wristMotion_gravityX",
+    "wristMotion_gravityY",
+    "wristMotion_gravityZ",
+    "wristMotion_accelerationX",
+    "wristMotion_accelerationY",
+    "wristMotion_accelerationZ"
+  ]
+}

@@ -7,3 +7,4 @@ pyqtgraph
 scikit-learn
 pandas
 tsfel
+torch

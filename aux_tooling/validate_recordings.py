@@ -1,8 +1,8 @@
-"""Sanity-check recorded watch data (and trimmed CSVs) before using it for training.
+"""Sanity-check recorded watch data, trimmed CSVs and the train/test dataset.
 
 Read-only: never modifies any data file.
 
-    python aux_tooling/validate_recordings.py                 # all raw recordings + trimmed CSVs
+    python aux_tooling/validate_recordings.py                 # raw recordings, trimmed CSVs, train/ + test/
     python aux_tooling/validate_recordings.py --only MM-30DBP  # recordings whose name contains this
     python aux_tooling/validate_recordings.py --plots out_dir  # also save one diagnostic PNG each
 
@@ -14,11 +14,11 @@ Checks for each raw recording (its WristMotion.csv):
              (WatchAccelerometerUncalibrated.csv). This is the key test that the
              acceleration columns are real and not damped/flattened. A small timing offset
              between the two streams is found and removed first; impact spikes are excluded.
-  movement   how much the wrist moves vs the public dataset for the same exercise
+  movement   how much the wrist moves vs the training set (train/) for the same exercise
   spikes     brief impacts above 3 g (dropping/racking dumbbells, knocks). They are real but
              not exercise motion: trim them out. They also used to squash plot y-axes.
-Trimmed CSVs (output folder): header, 100 Hz grid, gravity/quaternion magnitudes, empty
-cells, spikes and movement level.
+Trimmed CSVs (output folder) and the dataset CSVs (train/, test/): header, 100 Hz grid,
+gravity/quaternion magnitudes, empty cells, spikes and movement level.
 
 Exit code 1 if any check FAILs.
 """
@@ -99,9 +99,10 @@ def movement_level(a: np.ndarray, g: np.ndarray, rot: np.ndarray) -> Optional[fl
     return float(np.percentile(am[act], 90)) if act.any() else None
 
 
-def public_reference(cfg: dict) -> Dict[str, List[float]]:
+def train_reference(cfg: dict) -> Dict[str, List[float]]:
+    """Movement level of every training CSV, by exercise code."""
     ref: Dict[str, List[float]] = collections.defaultdict(list)
-    for f in tc.list_public(tc.resolve_path(cfg.get("public_data_dir", "data_raw_public"))):
+    for f in tc.list_public(tc.split_dir(cfg, "train")):
         try:
             d = tc.load_public(f.path)
         except Exception:  # noqa: BLE001
@@ -121,16 +122,16 @@ def compare_movement(res: Result, level: Optional[float], codes: List[str],
         return
     vals = [v for c in codes for v in ref.get(c.upper(), [])]
     if not vals:
-        res.add("movement", INFO, f"accel p90 {level:.2f} g (no public files for "
+        res.add("movement", INFO, f"accel p90 {level:.2f} g (no training files for "
                 f"{'/'.join(codes) or 'this exercise'} to compare)")
         return
     med = float(np.median(vals))
     ratio = level / med
     status = PASS if 0.5 <= ratio <= 2.0 else WARN
-    note = "" if status == PASS else (" much less movement than the public data: check the "
+    note = "" if status == PASS else (" much less movement than the training set: check the "
                                       "watch was snug and the reps are in the recording"
-                                      if ratio < 0.5 else " much more movement than the public data")
-    res.add("movement", status, f"accel p90 {level:.2f} g vs public {codes[0]} median {med:.2f} g "
+                                      if ratio < 0.5 else " much more movement than the training set")
+    res.add("movement", status, f"accel p90 {level:.2f} g vs train {codes[0]} median {med:.2f} g "
             f"({ratio:.1f}x, n={len(vals)}){note}")
 
 
@@ -224,13 +225,13 @@ def check_recording(rec: tc.Recording, cfg: dict, exercises: List[tc.Exercise],
     return res
 
 
-# -------------------------------------------------------------------------- trimmed CSVs
+# --------------------------------------------------------- trimmed and dataset CSVs
 def check_trimmed(path: Path, cfg: dict, exercises: List[tc.Exercise],
                   ref: Dict[str, List[float]]) -> Result:
     res = Result(path.name)
     header = [h.strip() for h in path.open(encoding="utf-8-sig").readline().split(",")]
     res.add("header", PASS if header == tc.OUTPUT_HEADER else FAIL,
-            "matches data_raw_public" if header == tc.OUTPUT_HEADER else
+            "matches the dataset format" if header == tc.OUTPUT_HEADER else
             f"differs: {set(header) ^ set(tc.OUTPUT_HEADER) or 'column order'}")
     d = tc.load_public(path)
     dt = np.diff(d.t)
@@ -331,16 +332,19 @@ def main() -> int:
     ap.add_argument("--only", help="only check names containing this text")
     ap.add_argument("--plots", type=Path, help="folder to save one diagnostic PNG per file")
     ap.add_argument("--no-trimmed", action="store_true", help="skip the trimmed CSVs")
+    ap.add_argument("--no-dataset", action="store_true", help="skip the train/ and test/ CSVs")
     args = ap.parse_args()
 
     cfg = tc.load_config()
     exercises = tc.load_exercises(cfg)
-    print("Reading public reference data...", flush=True)
-    ref = public_reference(cfg)
+    print("Reading training-set reference data...", flush=True)
+    ref = train_reference(cfg)
     results: List[Result] = []
 
     raw_dir = tc.resolve_path(cfg["raw_data_dir"])
     print(f"\n=== Raw recordings: {tc.to_config_path(raw_dir)} ===")
+    if not raw_dir.is_dir():
+        print("  (folder not found on this machine - skipped)")
     for rec in tc.list_recordings(raw_dir):
         if args.only and args.only.lower() not in rec.name.lower():
             continue
@@ -354,10 +358,17 @@ def main() -> int:
         if args.plots:
             save_plot(res, args.plots)
 
-    out_dir = tc.resolve_path(cfg["output_dir"])
-    if not args.no_trimmed and out_dir.is_dir():
-        print(f"\n=== Trimmed CSVs: {tc.to_config_path(out_dir)} ===")
-        for f in sorted(out_dir.glob("*.csv")):
+    csv_dirs = []
+    if not args.no_trimmed:
+        csv_dirs.append(("Trimmed CSVs", tc.resolve_path(cfg["output_dir"])))
+    if not args.no_dataset:
+        csv_dirs += [("Train set", tc.split_dir(cfg, "train")),
+                     ("Test set", tc.split_dir(cfg, "test"))]
+    for title, folder in csv_dirs:
+        if not folder.is_dir():
+            continue
+        print(f"\n=== {title}: {tc.to_config_path(folder)} ===")
+        for f in sorted(folder.glob("*.csv")):
             if args.only and args.only.lower() not in f.name.lower():
                 continue
             try:

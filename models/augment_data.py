@@ -14,7 +14,7 @@ from scipy.spatial.transform import Rotation
 
 # JSON config file path
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = ROOT / "splits" / "data_split.json"
+CONFIG_PATH = ROOT / "knn-configs" / "data_split.json"
 OUTPUT_DIR = ROOT / "data_augmented"
 
 # data augmentation settings

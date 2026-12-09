@@ -29,14 +29,13 @@ DEFAULT_CONFIG = {
     "max_gap_s": 0.1,
     "filename_template": "{date}_{code}{weight}{set}_R{reps}-{start}",
     "unknown_reps_token": "UNK",
-    "public_data_dir": "data_raw_public",
-    "manual_train_dir": "manual_train",
-    "manual_test_dir": "manual_test",
+    "train_dir": "train",
+    "test_dir": "test",
     "phone_mode": False,
     "phone_output_dir": "data_formatted_phone",
 }
 
-# Column layout of the CSVs in data_raw_public. Exports follow it exactly.
+# Column layout of the dataset CSVs (train/, test/). Exports follow it exactly.
 WRIST_FIELDS = [
     "rotationRateX", "rotationRateY", "rotationRateZ",
     "gravityX", "gravityY", "gravityZ",
@@ -52,7 +51,7 @@ OUTPUT_HEADER = (
 def is_watch_sensor(stem: str) -> bool:
     """SensorLogger names Apple Watch streams WristMotion, Watch*, and HeartRate; everything
     else (Accelerometer, Gyroscope, Gravity, Orientation, Magnetometer, ...) is the phone.
-    The public dataset is watch-only, so only watch streams may ever be exported."""
+    The dataset is watch-only, so only watch streams may ever be exported."""
     s = stem.lower()
     return s == "wristmotion" or s.startswith("watch") or s == "heartrate"
 
@@ -89,6 +88,12 @@ def output_dir_key(cfg: dict) -> str:
 
 def output_dir(cfg: dict) -> Path:
     key = output_dir_key(cfg)
+    return resolve_path(cfg.get(key) or DEFAULT_CONFIG[key])
+
+
+def split_dir(cfg: dict, which: str) -> Path:
+    """The dataset folder the models read: which = "train" or "test"."""
+    key = f"{which}_dir"
     return resolve_path(cfg.get(key) or DEFAULT_CONFIG[key])
 
 
@@ -313,7 +318,7 @@ def _parse_tolerant(path: Path, ncols: int) -> np.ndarray:
 
 
 def _parse_filled(path: Path, ncols: int) -> np.ndarray:
-    """Fast path for CSVs with empty cells and/or text columns (e.g. the public files):
+    """Fast path for CSVs with empty cells and/or text columns (e.g. the dataset CSVs):
     fill empty cells with 'nan', skip columns that hold text, then use numpy's C parser.
     Raises ValueError for ragged files (the tolerant parser handles those)."""
     with open(path, encoding="utf-8-sig", errors="replace") as fh:
@@ -520,7 +525,7 @@ class ExportRequest:
 
 
 def _num_token(x: float) -> str:
-    """61 -> '61', 7.5 -> '7_5' (matches data_raw_public naming)."""
+    """61 -> '61', 7.5 -> '7_5' (matches the dataset's file naming)."""
     s = f"{x:g}"
     return s.replace(".", "_")
 
@@ -633,7 +638,7 @@ def export_csv(req: ExportRequest, wrist: SensorData, cfg: dict, out_path: Path)
     # (and an overwritten file is only replaced once the new one is complete).
     tmp = out_path.with_name("." + out_path.name + ".tmp")
     with open(tmp, "w", newline="", encoding="utf-8") as fh:
-        # data_raw_public uses Windows line endings (CRLF); match it exactly.
+        # The dataset CSVs use Windows line endings (CRLF); match them exactly.
         w = csv.writer(fh, lineterminator="\r\n")
         w.writerow(OUTPUT_HEADER)
         w.writerows(rows)
@@ -822,7 +827,7 @@ def move_to_trash(path: Path) -> bool:
         return False
 
 
-# ------------------------------------------------------------- public data (read-only)
+# ---------------------------------------------------- labelled dataset CSVs (read-only)
 @dataclass
 class PublicFile:
     path: Path
@@ -850,8 +855,9 @@ def _num_or_none(text: str) -> Optional[float]:
 
 
 def list_public(folder: Path) -> List[PublicFile]:
-    """The public CSVs with their labels, read from the first data row of each file (the
-    file names aren't always well formed). Only reads; never writes."""
+    """Labelled CSVs (train/, test/, trimmed output) with their labels, read from the
+    first data row of each file (the file names aren't always well formed). Only reads;
+    never writes."""
     out = []
     if not folder.is_dir():
         return out
@@ -873,7 +879,7 @@ def list_public(folder: Path) -> List[PublicFile]:
 
 
 def load_public(path: Path) -> SensorData:
-    """A public CSV's sensor columns (wristMotion_*), named without the prefix so they plot
+    """A labelled CSV's sensor columns (wristMotion_*), named without the prefix so they plot
     like the raw recordings. Label columns (weight, set, ...) are left out."""
     d = load_sensor(path)
     keep = [i for i, c in enumerate(d.columns) if c.lower().startswith("wristmotion_")]
@@ -994,15 +1000,18 @@ def trimmed_origins(files: List[Path], recordings: List[Recording],
     return out
 
 
-# ------------------------------------------------------------ manual train/test bins
+# ------------------------------------------------------------ train/test split (bins)
+# The bins are the dataset folders the models read (train_dir / test_dir, i.e. train/ and
+# test/). The pool is our trimmed CSVs (output_dir), a staging area: files are copied from
+# it into a bin.
 @dataclass
 class PoolFile:
-    """A labelled CSV that can go in a manual train/test bin, with what's needed to sort it:
-    exercise, who recorded it and when."""
-    path: Path                    # where the file is (source folder, or a bin)
-    source: str                   # "ours", "public" or "unknown"
+    """A labelled CSV in the pool or a bin, with what's needed to sort it: exercise, who
+    recorded it and when."""
+    path: Path                    # where the file is (pool folder, or a bin)
+    source: str                   # "trimmed" (has a copy in output_dir) or "dataset" (only in a bin)
     info: PublicFile
-    who: str                      # recorder initials ("MM"), "Public" or "?"
+    who: str                      # recorder initials ("MM") or "?"
     when: Optional[datetime]      # when the recording was made
 
     @property
@@ -1010,35 +1019,42 @@ class PoolFile:
         return self.path.name
 
 
-def pool_files(cfg: dict, recordings: List[Recording],
-               spans: Dict[str, Tuple[datetime, datetime]],
-               exercises: List[Exercise]) -> List[PoolFile]:
-    """Every CSV that can be put in a bin: our trimmed CSVs (output_dir) and the public ones
-    (public_data_dir). Only reads."""
-    ours = list_public(resolve_path(cfg["output_dir"]))
-    origins = trimmed_origins([f.path for f in ours], recordings, spans, exercises, cfg)
+def _with_origins(files: List[PublicFile], source: str, recordings: List[Recording],
+                  spans: Dict[str, Tuple[datetime, datetime]], exercises: List[Exercise],
+                  cfg: dict) -> List[PoolFile]:
+    """PoolFiles for CSVs in one folder, with who/when taken from the raw recording each
+    was cut from (when it can be found in raw_data_dir)."""
+    origins = trimmed_origins([f.path for f in files], recordings, spans, exercises, cfg)
     out = []
-    for f in ours:
+    for f in files:
         rec = origins.get(f.path)
         when = rec.start_time if rec and rec.start_time else f.recorded
-        out.append(PoolFile(f.path, "ours", f, recorder_of(rec) if rec else "?", when))
-    for f in list_public(resolve_path(cfg["public_data_dir"])):
-        out.append(PoolFile(f.path, "public", f, "Public", f.recorded))
+        out.append(PoolFile(f.path, source, f, recorder_of(rec) if rec else "?", when))
     return out
 
 
-def bin_files(bin_dir: Path, pool: List[PoolFile]) -> List[PoolFile]:
-    """The CSVs in a bin. Each is a copy of a pool file, so its details come from the pool
-    entry with the same name; a file with no match is read on its own (source 'unknown')."""
+def pool_files(cfg: dict, recordings: List[Recording],
+               spans: Dict[str, Tuple[datetime, datetime]],
+               exercises: List[Exercise]) -> List[PoolFile]:
+    """Every CSV that can be put in a bin: our trimmed CSVs (output_dir). Only reads."""
+    return _with_origins(list_public(resolve_path(cfg["output_dir"])), "trimmed",
+                         recordings, spans, exercises, cfg)
+
+
+def bin_files(bin_dir: Path, pool: List[PoolFile], recordings: List[Recording],
+              spans: Dict[str, Tuple[datetime, datetime]], exercises: List[Exercise],
+              cfg: dict) -> List[PoolFile]:
+    """The CSVs in a bin. One with a copy in the pool takes its details from that pool
+    entry; the rest (source 'dataset') are matched to the raw recordings on their own."""
     by_name = {p.name: p for p in pool}
-    out = []
+    out, alone = [], []
     for f in list_public(bin_dir):
         src = by_name.get(f.path.name)
         if src is not None:
             out.append(PoolFile(f.path, src.source, src.info, src.who, src.when))
         else:
-            out.append(PoolFile(f.path, "unknown", f, "?", f.recorded))
-    return out
+            alone.append(f)
+    return out + _with_origins(alone, "dataset", recordings, spans, exercises, cfg)
 
 
 def place_in_bin(paths: List[Path], target: Path, other: Path) -> Tuple[int, List[str]]:
@@ -1070,7 +1086,8 @@ def place_in_bin(paths: List[Path], target: Path, other: Path) -> Tuple[int, Lis
 def remove_from_bin(paths: List[Path], bin_dirs: List[Path],
                     pool_names: set) -> Tuple[int, List[str]]:
     """Take files out of a bin. Copies of pool files are deleted; a file that exists only in
-    the bin goes to the Trash instead, so nothing unique is lost. Only touches bin files."""
+    the bin (e.g. a dataset CSV with no trimmed copy) goes to the Trash instead, so nothing
+    unique is lost. Only touches bin files."""
     bins = {d.resolve() for d in bin_dirs}
     removed, problems = 0, []
     for p in paths:

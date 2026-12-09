@@ -139,7 +139,7 @@ def extract(files, t_cfg, j_cfg):
 
 def train_test(j_cfg, stamp):
     root = Path(__file__).resolve().parent.parent
-    t_cfg = tsfel.get_features_by_domain(json_path = root / "configs" / "my_features.json")
+    t_cfg = tsfel.get_features_by_domain(json_path = root / "knn-configs" / "my_features.json")
 
     # ======================================================================
     # Written by Claude (AI) - purely for debugging/convenience purposes.
@@ -208,7 +208,7 @@ def main() -> int:
     global w_s, ov
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     root = Path(__file__).resolve().parent.parent
-    j_cfg = json.loads((root / "configs" / "data_split.json").read_text())
+    j_cfg = json.loads((root / "knn-configs" / "data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")

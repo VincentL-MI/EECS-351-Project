@@ -7,10 +7,9 @@
   "max_gap_s": 0.1,
   "filename_template": "{date}_{code}{weight}{set}_R{reps}-{start}",
   "unknown_reps_token": "UNK",
-  "public_data_dir": "data_augmented",
-  "manual_train_dir": "manual_train",
-  "manual_test_dir": "manual_test",
+  "train_dir": "train",
+  "test_dir": "test",
   "phone_mode": false,
   "phone_output_dir": "data_formatted_phone",
-  "_help": "Config for data_handler.py. Relative paths are resolved from the repository root. filename_template fields: {date} DDMMYY of the recording, {code} exercise shortcode, {weight} -> '_W<kg>' or '' if blank, {set} -> '_S<n>' or '' if blank, {reps} -> the rep count or unknown_reps_token, {start} segment start time YYYY-MM-DD_HH-MM-SS, {recording} recording folder name. public_data_dir: folder shown (read-only) in the Public data tab. manual_train_dir / manual_test_dir: the bins the Train/test split tab copies CSVs into. phone_mode: true exports the wrist-worn phone's Gyroscope/Gravity/Accelerometer/Orientation merged into the wristMotion_* columns (same units as the watch) instead of the watch's WristMotion (toggled by the Source switch in the app). phone_output_dir: where phone-mode CSVs are saved."
+  "_help": "Config for data_handler.py. Relative paths are resolved from the repository root. raw_data_dir: SensorLogger recording folders (local only, gitignored). output_dir: where the Trim tab saves trimmed CSVs; a local staging area (gitignored) that the Train/test split tab copies from. train_dir / test_dir: the dataset folders the models read (knn-configs/data_split.json); the Train/test split tab's bins and the Viewer's Train/Test sources. filename_template fields: {date} DDMMYY of the recording, {code} exercise shortcode, {weight} -> '_W<kg>' or '' if blank, {set} -> '_S<n>' or '' if blank, {reps} -> the rep count or unknown_reps_token, {start} segment start time YYYY-MM-DD_HH-MM-SS, {recording} recording folder name. phone_mode: true exports the wrist-worn phone's Gyroscope/Gravity/Accelerometer/Orientation merged into the wristMotion_* columns (same units as the watch) instead of the watch's WristMotion (toggled by the Source switch in the app). phone_output_dir: where phone-mode CSVs are saved."
 }

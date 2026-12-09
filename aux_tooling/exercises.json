@@ -1,5 +1,5 @@
 {
-  "_help": "Exercise list for the CSV trim tool. 'code' is the shortcode used in file names and the 'activity' column. 'encoded' is the 'activityEncoded' value; codes that also appear in data_raw_public reuse the public value, new ones start at 40. 'aliases' are extra tokens used to auto-detect the exercise from a recording folder name (case-insensitive).",
+  "_help": "Exercise list for the CSV trim tool. 'code' is the shortcode used in file names and the 'activity' column. 'encoded' is the 'activityEncoded' value; codes from the original public dataset keep its value, new ones start at 40. 'aliases' are extra tokens used to auto-detect the exercise from a recording folder name (case-insensitive).",
   "exercises": [
     {"name": "Pull Up",                              "code": "APULL",  "encoded": 28, "aliases": ["PULL"]},
     {"name": "Incline Dumbbell Bench Press",         "code": "30DBP",  "encoded": 11, "aliases": []},

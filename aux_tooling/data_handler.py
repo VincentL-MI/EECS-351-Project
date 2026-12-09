@@ -1,6 +1,6 @@
 """Data Handler: view raw SensorLogger recordings, trim a segment, label it with an
-exercise and save it in the data_raw_public CSV format; view the public and trimmed CSVs;
-and hand-pick custom train/test sets (manual_train / manual_test) by drag and drop.
+exercise and save it in the dataset CSV format; view the train/test and trimmed CSVs;
+and move trimmed CSVs into the train/ and test/ folders the models read, by drag and drop.
 
 Run from the repo root (with the venv active):
     python aux_tooling/data_handler.py
@@ -958,22 +958,24 @@ class FilterBar(QWidget):
 
 
 # ------------------------------------------------------------------------ viewer tab
-class PublicTab(QWidget):
-    """Read-only viewer for the public CSVs and for our own trimmed CSVs (same format):
-    pick a file, zoom/pan/hover, and try ideal filters on it. Nothing here writes to disk."""
+class DataTab(QWidget):
+    """Read-only viewer for the dataset CSVs (train/, test/) and for our trimmed CSVs (same
+    format): pick a file, zoom/pan/hover, and try ideal filters on it. Nothing here writes
+    to disk."""
 
-    SOURCES = {"public": ("Public data", "public_data_dir", "data_raw_public"),
-               "trimmed": ("Our trimmed data", "output_dir", "data_formatted")}
+    SOURCES = {"train": ("Train set", "train_dir"),
+               "test": ("Test set", "test_dir"),
+               "trimmed": ("Our trimmed data", "output_dir")}
 
     def __init__(self, win: "MainWindow") -> None:
         super().__init__()
         self.win = win
-        self.source = "public"
+        self.source = "train"
         self.files: List[tc.PublicFile] = []
         self.raw: Optional[tc.SensorData] = None
         self.spectrum: Optional[tc.Spectrum] = None
         self._cache: Dict[Path, tuple] = {}   # path -> (SensorData, Spectrum, mtime)
-        self._origin: Dict[Path, tc.Recording] = {}  # trimmed CSV -> raw recording it came from
+        self._origin: Dict[Path, tc.Recording] = {}  # CSV -> raw recording it was cut from
         self._hidden: set = set()
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -994,7 +996,7 @@ class PublicTab(QWidget):
         src_row.setSpacing(6)
         self.src_group = QButtonGroup(self)
         self.src_btns = {}
-        for key, text in (("public", "Public"), ("trimmed", "Our trimmed")):
+        for key, text in (("train", "Train"), ("test", "Test"), ("trimmed", "Our trimmed")):
             b = QToolButton()
             b.setObjectName("chip")
             b.setText(text)
@@ -1005,10 +1007,10 @@ class PublicTab(QWidget):
             self.src_btns[key] = b
             src_row.addWidget(b)
         src_row.addStretch(1)
-        self.src_btns["public"].setChecked(True)
+        self.src_btns["train"].setChecked(True)
         left.lay.addLayout(src_row)
         head = QHBoxLayout()
-        self.heading = label("Public data", "h1")
+        self.heading = label(self.SOURCES["train"][0], "h1")
         head.addWidget(self.heading)
         head.addStretch(1)
         self.count = label("", "faint")
@@ -1073,8 +1075,7 @@ class PublicTab(QWidget):
     def folder(self) -> Path:
         if self.source == "trimmed":  # follows the watch/phone mode of the Trim tab
             return tc.output_dir(self.win.cfg)
-        _, key, default = self.SOURCES[self.source]
-        return tc.resolve_path(self.win.cfg.get(key, default))
+        return tc.split_dir(self.win.cfg, self.source)
 
     def ensure_loaded(self) -> None:
         self.reload()  # cheap (reads one row per file); also picks up newly saved files
@@ -1103,11 +1104,9 @@ class PublicTab(QWidget):
         cur = self.list.currentItem()
         prev = cur.data(Qt.UserRole).path if cur is not None else None
         self.files = tc.list_public(folder)
-        self._origin = {}
-        if self.source == "trimmed":
-            w = self.win
-            self._origin = tc.trimmed_origins([f.path for f in self.files], w.recordings,
-                                              w._spans, w.exercises, w.cfg)
+        w = self.win
+        self._origin = tc.trimmed_origins([f.path for f in self.files], w.recordings,
+                                          w._spans, w.exercises, w.cfg)
         names = self._names()
         self.list.blockSignals(True)
         self.list.clear()
@@ -1126,7 +1125,9 @@ class PublicTab(QWidget):
         self._filter_list(self.search.text())
         if not self.files:
             what = ("Save some trimmed CSVs in the Trim & label tab first."
-                    if self.source == "trimmed" else "Set public_data_dir in data_handler_config.json.")
+                    if self.source == "trimmed" else
+                    f"Add CSVs in the Train/test split tab, or set {self.SOURCES[self.source][1]} "
+                    "in data_handler_config.json.")
             self.plots.show_message(f"No CSVs found in\n{folder}\n\n{what}")
         for i in range(self.list.count()):
             if self.list.item(i).data(Qt.UserRole).path == prev:
@@ -1145,18 +1146,15 @@ class PublicTab(QWidget):
     def _row(self, index):
         f: tc.PublicFile = index.data(Qt.UserRole)
         title = f"{f.activity}  ·  set {self._fmt(f.set_no)}  ·  {self._fmt(f.reps)} reps"
-        if self.source == "trimmed":
-            rec = self._origin.get(f.path)
-            when_dt = rec.start_time if rec and rec.start_time else f.recorded
-            when = when_dt.strftime("%d %b %Y · %H:%M:%S") if when_dt else f.path.stem
-            return title, when, f"by {tc.recorder_of(rec)}" if rec else "by ?", TEXT_2, False
-        when = f.recorded.strftime("%d %b %Y · %H:%M:%S") if f.recorded else f.path.stem
-        badge = f"W {self._fmt(f.weight)}" if f.weight is not None else ""
+        rec = self._origin.get(f.path)
+        when_dt = rec.start_time if rec and rec.start_time else f.recorded
+        when = when_dt.strftime("%d %b %Y · %H:%M:%S") if when_dt else f.path.stem
+        if rec:
+            return title, when, f"by {tc.recorder_of(rec)}", TEXT_2, False
+        badge = f"W {self._fmt(f.weight)}" if f.weight is not None else "by ?"
         return title, when, badge, TEXT_3, False
 
     def _tooltip(self, f: tc.PublicFile) -> str:
-        if self.source != "trimmed":
-            return f.path.name
         lines = [f.path.name, ""]
         rec = self._origin.get(f.path)
         if rec is None:
@@ -1210,7 +1208,7 @@ class PublicTab(QWidget):
         t = self.raw.t
         dur = t[-1] - t[0] if len(t) > 1 else 0.0
         enc = f"  ·  activityEncoded {self._fmt(f.encoded)}" if f.encoded is not None else ""
-        rec = self._origin.get(f.path) if self.source == "trimmed" else None
+        rec = self._origin.get(f.path)
         who = ""
         if rec is not None:
             who = f"recorded by {tc.recorder_of(rec)}"
@@ -1375,12 +1373,12 @@ class DropList(QListWidget):
 
 
 class SplitTab(QWidget):
-    """Build custom train/test sets by hand: drag CSVs from our trimmed data and the public
-    data into the manual_train / manual_test bins. Bins hold copies, so the source folders
-    are never changed. A file can only be in one bin at a time."""
+    """Build the train/test split by hand: drag CSVs from our trimmed data (output_dir) into
+    the Train / Test bins, which are the train/ and test/ folders the models read. Bins hold
+    copies, so the trimmed folder is never changed. A file can only be in one bin at a time."""
 
-    BINS = {"train": ("Train", "manual_train_dir", "manual_train"),
-            "test": ("Test", "manual_test_dir", "manual_test")}
+    BINS = {"train": ("Train", "train_dir"),
+            "test": ("Test", "test_dir")}
 
     def __init__(self, win: "MainWindow") -> None:
         super().__init__()
@@ -1389,7 +1387,6 @@ class SplitTab(QWidget):
         self.bins: Dict[str, List[tc.PoolFile]] = {"train": [], "test": []}
         self._where: Dict[str, str] = {}      # file name -> bin it's in
         self._who_col: Dict[str, str] = {}
-        self.source = "all"
         self._watcher = QFileSystemWatcher(self)
         self._watcher.directoryChanged.connect(lambda _p: self._reload_timer.start())
         self._reload_timer = QTimer(self)
@@ -1409,29 +1406,15 @@ class SplitTab(QWidget):
         left = Panel()
         left.setMinimumWidth(380)
         head = QHBoxLayout()
-        head.addWidget(label("All data", "h1"))
+        head.addWidget(label("Trimmed data", "h1"))
         head.addStretch(1)
         self.pool_count = label("", "faint")
         head.addWidget(self.pool_count)
         left.lay.addLayout(head)
+        self.pool_path = ElidedLabel("", "path")
+        left.lay.addWidget(self.pool_path)
         src_row = QHBoxLayout()
         src_row.setSpacing(6)
-        grp = QButtonGroup(self)
-        self.src_btns = {}
-        for key, text, tip in (("all", "All", "Our trimmed CSVs and the public CSVs"),
-                               ("ours", "Ours", "Trimmed CSVs we recorded (output_dir)"),
-                               ("public", "Public", "The public dataset (public_data_dir)")):
-            b = QToolButton()
-            b.setObjectName("chip")
-            b.setText(text)
-            b.setToolTip(tip)
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _=False, k=key: self._set_source(k))
-            grp.addButton(b)
-            self.src_btns[key] = b
-            src_row.addWidget(b)
-        self.src_btns["all"].setChecked(True)
         src_row.addStretch(1)
         self.hide_binned = QCheckBox("Hide files in a bin")
         self.hide_binned.setToolTip("Only list files that aren't in Train or Test yet")
@@ -1483,7 +1466,7 @@ class SplitTab(QWidget):
         outer.addWidget(self.check)
 
     def _bin_panel(self, key: str) -> QWidget:
-        title, _, _ = self.BINS[key]
+        title = self.BINS[key][0]
         p = Panel()
         p.setMinimumWidth(300)
         head = QHBoxLayout()
@@ -1521,8 +1504,7 @@ class SplitTab(QWidget):
 
     # -- data
     def bin_dir(self, key: str) -> Path:
-        _, cfg_key, default = self.BINS[key]
-        return tc.resolve_path(self.win.cfg.get(cfg_key, default))
+        return tc.split_dir(self.win.cfg, key)
 
     def ensure_loaded(self) -> None:
         self.reload()
@@ -1532,13 +1514,16 @@ class SplitTab(QWidget):
         for key in self.BINS:
             self.bin_dir(key).mkdir(parents=True, exist_ok=True)
         self.pool = tc.pool_files(w.cfg, w.recordings, w._spans, w.exercises)
+        self.pool_path.setText(tc.to_config_path(tc.resolve_path(w.cfg["output_dir"])) + "/")
         for key in self.BINS:
-            self.bins[key] = tc.bin_files(self.bin_dir(key), self.pool)
+            self.bins[key] = tc.bin_files(self.bin_dir(key), self.pool, w.recordings,
+                                          w._spans, w.exercises, w.cfg)
             self.bin_paths[key].setText(tc.to_config_path(self.bin_dir(key)) + "/")
         self._where = {f.name: key for key in self.BINS for f in self.bins[key]}
-        recorders = sorted({f.who for f in self.pool} - {"Public", "?"})
+        everyone = self.pool + [f for key in self.BINS for f in self.bins[key]]
+        recorders = sorted({f.who for f in everyone} - {"?"})
         self._who_col = {who: SERIES[i % len(SERIES)] for i, who in enumerate(recorders)}
-        self._who_col.update({"Public": TEXT_3, "?": WARN})
+        self._who_col["?"] = WARN
         self._fill(self.pool_list, self.pool)
         for key in self.BINS:
             self._fill(self.bin_lists[key], self.bins[key])
@@ -1549,8 +1534,7 @@ class SplitTab(QWidget):
 
     def _watch(self) -> None:
         cfg = self.win.cfg
-        dirs = {str(tc.resolve_path(cfg["output_dir"])),
-                str(tc.resolve_path(cfg["public_data_dir"]))}
+        dirs = {str(tc.resolve_path(cfg["output_dir"]))}
         dirs |= {str(self.bin_dir(k)) for k in self.BINS}
         dirs = {d for d in dirs if Path(d).is_dir()}
         current = set(self._watcher.directories())
@@ -1599,10 +1583,6 @@ class SplitTab(QWidget):
         self.ex_filter.setCurrentIndex(max(i, 0))
         self.ex_filter.blockSignals(False)
 
-    def _set_source(self, source: str) -> None:
-        self.source = source
-        self._apply_filters()
-
     def _apply_filters(self) -> None:
         text = self.search.text().strip().lower()
         code = self.ex_filter.currentData()
@@ -1611,8 +1591,7 @@ class SplitTab(QWidget):
         for i in range(self.pool_list.count()):
             item = self.pool_list.item(i)
             f: tc.PoolFile = item.data(Qt.UserRole)
-            hide = ((self.source != "all" and f.source != self.source)
-                    or (code is not None and f.info.activity != code)
+            hide = ((code is not None and f.info.activity != code)
                     or (hide_binned and f.name in self._where)
                     or (bool(text) and text not in item.text().lower()))
             item.setHidden(hide)
@@ -1643,8 +1622,8 @@ class SplitTab(QWidget):
 
     def _tooltip(self, f: tc.PoolFile) -> str:
         names = self._names()
-        src = {"ours": "Our trimmed data", "public": "Public dataset",
-               "unknown": "Not found in our trimmed data or the public data"}[f.source]
+        src = {"trimmed": "Our trimmed data (a copy is in the trimmed folder)",
+               "dataset": "Dataset only (no copy in the trimmed folder)"}[f.source]
         lines = [f.name, "",
                  f"Exercise: {names.get(f.info.activity.upper(), '?')} ({f.info.activity})",
                  f"Recorded by: {f.who if f.who not in ('?',) else 'unknown'}",
@@ -1680,19 +1659,15 @@ class SplitTab(QWidget):
                 f"{b}Dates ({len(dates)})</span>&nbsp; {day_counts}")
         train = {f.info.activity for f in self.bins["train"]}
         test = {f.info.activity for f in self.bins["test"]}
-        hint = ("To train on these bins, set <code>\"data_dirs\": [\"manual_train\", "
-                "\"manual_test\"]</code> and <code>\"test_groups\": [\"manual_test\"]</code> in "
-                "splits/data_split.json.")
+        hint = (f"The models train on <code>{html.escape(tc.to_config_path(self.bin_dir('train')))}/</code> "
+                f"and test on <code>{html.escape(tc.to_config_path(self.bin_dir('test')))}/</code> "
+                "(<code>data_dirs</code> / <code>test_groups</code> in knn-configs/data_split.json).")
         problems = []
         if test - train:
             problems.append("In Test but not in Train (the model can't learn these): "
                             + ", ".join(sorted(test - train)))
         if train and test and train - test:
             problems.append("In Train but not tested: " + ", ".join(sorted(train - test)))
-        unknown = [f.name for k in self.BINS for f in self.bins[k] if f.source == "unknown"]
-        if unknown:
-            problems.append(f"{len(unknown)} bin file(s) aren't in our trimmed or the public "
-                            "data, so who/when is unknown")
         if problems:
             obj, text = "fmt_warn", "⚠ " + "<br>⚠ ".join(map(html.escape, problems))
         elif not (train and test):
@@ -1741,8 +1716,9 @@ class SplitTab(QWidget):
         ok = QMessageBox.question(
             self, f"Clear {title}",
             f"Take all {len(files)} files out of {tc.to_config_path(self.bin_dir(key))}?\n\n"
-            "These are copies: the originals in data_formatted / data_raw_public stay. "
-            "(A file that exists only in the bin is moved to the Trash.)")
+            "This removes them from the dataset the models use. Files with a copy in the "
+            "trimmed folder are deleted from the bin; files that exist only in the bin are "
+            "moved to the Trash.")
         if ok == QMessageBox.Yes:
             self._remove([f.path for f in files])
 
@@ -1791,9 +1767,9 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("root")
         self.tabs.addTab(root, "Trim && label")
-        self.public_tab = PublicTab(self)
-        self.public_tab.setObjectName("root")
-        self.tabs.addTab(self.public_tab, "Viewer (read-only)")
+        self.data_tab = DataTab(self)
+        self.data_tab.setObjectName("root")
+        self.tabs.addTab(self.data_tab, "Viewer (read-only)")
         self.split_tab = SplitTab(self)
         self.split_tab.setObjectName("root")
         self.tabs.addTab(self.split_tab, "Train/test split")
@@ -2544,7 +2520,7 @@ class MainWindow(QMainWindow):
         return tc.format_issues(req, self.export_data, self.cfg)
 
     def save(self) -> None:
-        if self.tabs.currentIndex() != 0:  # Ctrl/Cmd+S does nothing on the public tab
+        if self.tabs.currentIndex() != 0:  # Ctrl/Cmd+S only saves on the Trim tab
             return
         self._panel_timer.stop()
         self._refresh_export_panel()  # make sure the checks reflect the latest edits

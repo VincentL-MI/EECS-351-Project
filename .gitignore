@@ -15,8 +15,9 @@ results/
 cache/
 *.png
 
-manual_train/
-manual_test/
+# Data Handler staging: trimmed CSVs before they're copied into train/ or test/
+data_formatted/
+data_formatted_phone/
 
 data_raw_ours/
 data_raw_public/ 

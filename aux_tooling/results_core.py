@@ -1,4 +1,5 @@
-"""Read a training-run results folder (results/<stamp>/, written by models/train_and_test.py)
+"""Read a training-run results folder (results/<stamp>/ from models/trad_models.py, or
+results/<stamp>_cnn/ from models/cnn.py)
 and build a PDF report from it. No Qt in here: results_viewer.py (the GUI) and the command
 line below both use it.
 
@@ -190,8 +191,10 @@ def parse_summary(path: Path) -> RunSummary:
         line = line.strip()
         if not line:
             continue
-        if first and line.lower().startswith("features"):
-            s.features_source = line[len("features"):].strip()
+        prefix = next((p for p in ("features", "raw windows")
+                       if line.lower().startswith(p)), None) if first else None
+        if prefix:   # "Features recalculated" (trad_models) / "Raw windows ..." (cnn)
+            s.features_source = line[len(prefix):].strip()
             first = False
             continue
         first = False

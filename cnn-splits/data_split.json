@@ -3,7 +3,7 @@
     "models": ["tree", "knn", "bayes", "svm", "nn"],
     "data_dirs": ["test", "train", "data_augmented"],
     "test_groups": ["test"],
-    "classes": ["30DBP", "IDBC", "PULL", "WALK", "RUN"], 
+    "classes": ["30DBP", "IDBC", "PULL", "WALK", "RUN", "SACLR", "SBLP"], 
     "window_size": 400,
     "overlap": 0.5,
     "calculate_features": true,

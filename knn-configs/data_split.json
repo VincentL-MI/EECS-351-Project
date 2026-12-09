@@ -3,7 +3,7 @@
     "models": ["knn"],
     "data_dirs": ["test", "train"],
     "test_groups": ["test"],
-    "classes": ["30DBP", "IDBC", "PULL", "WALK", "RUN"], 
+    "classes": ["30DBP", "IDBC", "PULL", "WALK", "RUN",  "SACLR", "SBLP"], 
     "window_size": 300,
     "overlap": 0.5,
     "calculate_features": true,

@@ -75,6 +75,12 @@ Teammates pick up changes by re-running `pip install -r requirements.txt`.
 
 
 ## Misc:
+- To compare how much data each exercise has in the public dataset vs what we recorded (and
+  what's already in `train/` / `test/`), open the **Exercise coverage** tab of the Data
+  Handler, or print the same table in the terminal:
+```
+python aux_tooling/data_handler.py --coverage
+```
 - If you want to view how many of each exercise we have run the following command in the terminal (naming convention does have to be satisfied
 ```
 ls *.csv | cut -d_ -f2 | sort | uniq -c | sort -rn

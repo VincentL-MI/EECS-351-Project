@@ -1,9 +1,12 @@
 """Data Handler: view raw SensorLogger recordings, trim a segment, label it with an
 exercise and save it in the dataset CSV format; view the train/test and trimmed CSVs;
-and move trimmed CSVs into the train/ and test/ folders the models read, by drag and drop.
+move trimmed CSVs into the train/ and test/ folders the models read, by drag and drop; and
+compare how much data each exercise has in the public dataset vs ours (Exercise coverage).
 
 Run from the repo root (with the venv active):
     python aux_tooling/data_handler.py
+    python aux_tooling/data_handler.py --coverage   # per-exercise data counts, public vs
+                                                    # ours (same as the Exercise coverage tab)
 """
 from __future__ import annotations
 
@@ -25,7 +28,8 @@ from PySide6.QtWidgets import (
     QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QCheckBox, QGraphicsItem, QGraphicsView, QSplitter, QStyle, QStyledItemDelegate,
-    QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout,
+    QWidget,
 )
 import pyqtgraph as pg
 
@@ -113,6 +117,16 @@ QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {BORDER}; border-radius: 4px; min-height: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QSplitter::handle {{ background: transparent; }}
+QTableWidget {{ background: transparent; alternate-background-color: {SURFACE}; border: none;
+                outline: none; selection-background-color: #23446e; selection-color: {TEXT}; }}
+QTableWidget::item {{ padding: 0 8px; border: none; }}
+QHeaderView::section {{ background: {PANEL}; color: {TEXT_3}; border: none;
+                        border-bottom: 1px solid {BORDER}; padding: 6px 8px; font-size: 12px;
+                        font-weight: 600; }}
+QHeaderView::section:hover {{ color: {TEXT}; }}
+QTableCornerButton::section {{ background: {PANEL}; border: none; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: {BORDER}; border-radius: 4px; min-width: 30px; }}
 QStatusBar {{ background: {PANEL}; color: {TEXT_2}; border-top: 1px solid {BORDER}; }}
 QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px; }}
 """
@@ -1373,9 +1387,10 @@ class DropList(QListWidget):
 
 
 class SplitTab(QWidget):
-    """Build the train/test split by hand: drag CSVs from our trimmed data (output_dir) into
-    the Train / Test bins, which are the train/ and test/ folders the models read. Bins hold
-    copies, so the trimmed folder is never changed. A file can only be in one bin at a time."""
+    """Build the train/test split by hand: drag CSVs from our trimmed data (output_dir) or the
+    public dataset (public_data_dir) into the Train / Test bins, which are the train/ and test/
+    folders the models read. Bins hold copies, so the source folders are never changed. A
+    file can only be in one bin at a time."""
 
     BINS = {"train": ("Train", "train_dir"),
             "test": ("Test", "test_dir")}
@@ -1387,6 +1402,7 @@ class SplitTab(QWidget):
         self.bins: Dict[str, List[tc.PoolFile]] = {"train": [], "test": []}
         self._where: Dict[str, str] = {}      # file name -> bin it's in
         self._who_col: Dict[str, str] = {}
+        self.source = "all"                   # pool source filter: all / trimmed / public
         self._watcher = QFileSystemWatcher(self)
         self._watcher.directoryChanged.connect(lambda _p: self._reload_timer.start())
         self._reload_timer = QTimer(self)
@@ -1406,7 +1422,7 @@ class SplitTab(QWidget):
         left = Panel()
         left.setMinimumWidth(380)
         head = QHBoxLayout()
-        head.addWidget(label("Trimmed data", "h1"))
+        head.addWidget(label("Available data", "h1"))
         head.addStretch(1)
         self.pool_count = label("", "faint")
         head.addWidget(self.pool_count)
@@ -1415,6 +1431,22 @@ class SplitTab(QWidget):
         left.lay.addWidget(self.pool_path)
         src_row = QHBoxLayout()
         src_row.setSpacing(6)
+        grp = QButtonGroup(self)
+        self.src_btns = {}
+        for key, text, tip in (("all", "All", "Our trimmed CSVs and the public CSVs"),
+                               ("trimmed", "Ours", "Trimmed CSVs we recorded (output_dir)"),
+                               ("public", "Public", "The public dataset (public_data_dir)")):
+            b = QToolButton()
+            b.setObjectName("chip")
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self._set_source(k))
+            grp.addButton(b)
+            self.src_btns[key] = b
+            src_row.addWidget(b)
+        self.src_btns["all"].setChecked(True)
         src_row.addStretch(1)
         self.hide_binned = QCheckBox("Hide files in a bin")
         self.hide_binned.setToolTip("Only list files that aren't in Train or Test yet")
@@ -1423,7 +1455,7 @@ class SplitTab(QWidget):
         left.lay.addLayout(src_row)
         filt = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Filter: code, name, MM, KL, date (24 Nov)…")
+        self.search.setPlaceholderText("Filter: code, name, MM, KL, Public, date (24 Nov)…")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda _: self._apply_filters())
         filt.addWidget(self.search, 3)
@@ -1514,16 +1546,17 @@ class SplitTab(QWidget):
         for key in self.BINS:
             self.bin_dir(key).mkdir(parents=True, exist_ok=True)
         self.pool = tc.pool_files(w.cfg, w.recordings, w._spans, w.exercises)
-        self.pool_path.setText(tc.to_config_path(tc.resolve_path(w.cfg["output_dir"])) + "/")
+        self.pool_path.setText(f"{tc.to_config_path(tc.resolve_path(w.cfg['output_dir']))}/  +  "
+                               f"{tc.to_config_path(tc.public_dir(w.cfg))}/")
         for key in self.BINS:
             self.bins[key] = tc.bin_files(self.bin_dir(key), self.pool, w.recordings,
                                           w._spans, w.exercises, w.cfg)
             self.bin_paths[key].setText(tc.to_config_path(self.bin_dir(key)) + "/")
         self._where = {f.name: key for key in self.BINS for f in self.bins[key]}
         everyone = self.pool + [f for key in self.BINS for f in self.bins[key]]
-        recorders = sorted({f.who for f in everyone} - {"?"})
+        recorders = sorted({f.who for f in everyone} - {"?", "Public"})
         self._who_col = {who: SERIES[i % len(SERIES)] for i, who in enumerate(recorders)}
-        self._who_col["?"] = WARN
+        self._who_col.update({"Public": TEXT_3, "?": WARN})
         self._fill(self.pool_list, self.pool)
         for key in self.BINS:
             self._fill(self.bin_lists[key], self.bins[key])
@@ -1534,7 +1567,7 @@ class SplitTab(QWidget):
 
     def _watch(self) -> None:
         cfg = self.win.cfg
-        dirs = {str(tc.resolve_path(cfg["output_dir"]))}
+        dirs = {str(tc.resolve_path(cfg["output_dir"])), str(tc.public_dir(cfg))}
         dirs |= {str(self.bin_dir(k)) for k in self.BINS}
         dirs = {d for d in dirs if Path(d).is_dir()}
         current = set(self._watcher.directories())
@@ -1583,6 +1616,10 @@ class SplitTab(QWidget):
         self.ex_filter.setCurrentIndex(max(i, 0))
         self.ex_filter.blockSignals(False)
 
+    def _set_source(self, source: str) -> None:
+        self.source = source
+        self._apply_filters()
+
     def _apply_filters(self) -> None:
         text = self.search.text().strip().lower()
         code = self.ex_filter.currentData()
@@ -1591,7 +1628,8 @@ class SplitTab(QWidget):
         for i in range(self.pool_list.count()):
             item = self.pool_list.item(i)
             f: tc.PoolFile = item.data(Qt.UserRole)
-            hide = ((code is not None and f.info.activity != code)
+            hide = ((self.source != "all" and f.source != self.source)
+                    or (code is not None and f.info.activity != code)
                     or (hide_binned and f.name in self._where)
                     or (bool(text) and text not in item.text().lower()))
             item.setHidden(hide)
@@ -1623,7 +1661,8 @@ class SplitTab(QWidget):
     def _tooltip(self, f: tc.PoolFile) -> str:
         names = self._names()
         src = {"trimmed": "Our trimmed data (a copy is in the trimmed folder)",
-               "dataset": "Dataset only (no copy in the trimmed folder)"}[f.source]
+               "public": "Public dataset (a copy is in the public data folder)",
+               "dataset": "Dataset only (no copy in the trimmed or public folder)"}[f.source]
         lines = [f.name, "",
                  f"Exercise: {names.get(f.info.activity.upper(), '?')} ({f.info.activity})",
                  f"Recorded by: {f.who if f.who not in ('?',) else 'unknown'}",
@@ -1717,8 +1756,8 @@ class SplitTab(QWidget):
             self, f"Clear {title}",
             f"Take all {len(files)} files out of {tc.to_config_path(self.bin_dir(key))}?\n\n"
             "This removes them from the dataset the models use. Files with a copy in the "
-            "trimmed folder are deleted from the bin; files that exist only in the bin are "
-            "moved to the Trash.")
+            "trimmed or public data folder are deleted from the bin; files that exist only in "
+            "the bin are moved to the Trash.")
         if ok == QMessageBox.Yes:
             self._remove([f.path for f in files])
 
@@ -1729,6 +1768,348 @@ class SplitTab(QWidget):
 
 
 # ---------------------------------------------------------------------- main window
+class SortItem(QTableWidgetItem):
+    """Table cell that sorts by a number (Qt.UserRole + 1) instead of its text."""
+
+    def __lt__(self, other) -> bool:  # noqa: D105
+        a, b = self.data(Qt.UserRole + 1), other.data(Qt.UserRole + 1)
+        if a is None or b is None:
+            return super().__lt__(other)
+        return a < b
+
+
+class MinutesBar(QStyledItemDelegate):
+    """Paints the 'Minutes of data' cell as two bars, public (blue) over ours (orange), on
+    a scale shared by every row, with the numbers on the right."""
+
+    def __init__(self, scale_fn) -> None:
+        super().__init__()
+        self.scale_fn = scale_fn
+
+    def paint(self, p: QPainter, option, index) -> None:
+        vals = index.data(Qt.UserRole)
+        if not vals:
+            return super().paint(p, option, index)
+        pub, ours = vals
+        if option.state & QStyle.State_Selected:
+            p.fillRect(option.rect, QColor("#23446e"))
+        r = option.rect.adjusted(8, 6, -8, -6)
+        text_w = 78
+        bar_w = max(r.width() - text_w - 8, 10)
+        scale = max(self.scale_fn(), 1e-9)
+        h = max((r.height() - 2) // 2, 3)
+        p.save()
+        p.setPen(Qt.NoPen)
+        for i, (v, col) in enumerate(((pub, SERIES[0]), (ours, SERIES[1]))):
+            y = r.top() + i * (h + 2)
+            p.setBrush(QColor(RAISED))
+            p.drawRoundedRect(QRect(r.left(), y, bar_w, h), 2, 2)
+            if v > 0:
+                p.setBrush(QColor(col))
+                p.drawRoundedRect(QRect(r.left(), y, max(int(bar_w * v / scale), 2), h), 2, 2)
+        p.setPen(QColor(TEXT_2))
+        p.drawText(QRect(r.right() - text_w, option.rect.top(), text_w, option.rect.height()),
+                   Qt.AlignRight | Qt.AlignVCenter, f"{pub:.1f} / {ours:.1f}")
+        p.restore()
+
+
+class CoverageTab(QWidget):
+    """How much data there is per exercise in the public dataset vs what we recorded, and
+    what is already in train/ and test/, to help decide which exercises to add. Read-only."""
+
+    COLS = ["Code", "Exercise", "Status", "Public\nfiles", "Public\nreps",
+            "Minutes of data\npublic / ours", "Our\nrecordings", "Our\nCSVs",
+            "Train\npub/ours", "Test\npub/ours"]
+    STATUS_COL = {"training": SUCCESS, "candidate": ACCENT, "ours only": WARN,
+                  "no data": TEXT_3, "unlabelled": TEXT_3}
+    FILTERS = (("all", "All"), ("candidate", "Candidates"), ("training", "Training"),
+               ("ours only", "Ours only"))
+
+    def __init__(self, win: "MainWindow") -> None:
+        super().__init__()
+        self.win = win
+        self.rows: List[tc.Coverage] = []
+        self.status_filter = "all"
+        self._max_min = 1.0
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        split = QSplitter(Qt.Horizontal)
+        split.setHandleWidth(10)
+        split.setChildrenCollapsible(False)
+        outer.addWidget(split)
+
+        main = Panel()
+        head = QHBoxLayout()
+        head.addWidget(label("Exercise coverage", "h1"))
+        head.addStretch(1)
+        self.count = label("", "faint")
+        head.addWidget(self.count)
+        main.lay.addLayout(head)
+        self.sources = label("", "faint", wrap=True)
+        self.sources.setTextFormat(Qt.RichText)
+        main.lay.addWidget(self.sources)
+
+        ctl = QHBoxLayout()
+        ctl.setSpacing(6)
+        group = QButtonGroup(self)
+        for key, text in self.FILTERS:
+            b = QToolButton()
+            b.setObjectName("chip")
+            b.setText(text)
+            b.setCheckable(True)
+            b.setChecked(key == "all")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self._set_filter(k))
+            group.addButton(b)
+            ctl.addWidget(b)
+        ctl.addSpacing(10)
+        self.known_only = QCheckBox("Only exercises in exercises.json")
+        self.known_only.setToolTip("Hide public codes that aren't in exercises.json yet")
+        self.known_only.toggled.connect(lambda _: self._apply_filters())
+        ctl.addWidget(self.known_only)
+        ctl.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter by code or name…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(260)
+        self.search.textChanged.connect(lambda _: self._apply_filters())
+        ctl.addWidget(self.search)
+        b = QPushButton("Rescan")
+        b.clicked.connect(self.reload)
+        ctl.addWidget(b)
+        main.lay.addLayout(ctl)
+
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        hh = self.table.horizontalHeader()
+        # fixed widths: ResizeToContents leaves room for a sort arrow in every column
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setStretchLastSection(False)
+        hh.setMinimumSectionSize(56)
+        for col, width in {0: 84, 2: 96, 3: 74, 4: 78, 5: 176, 6: 90, 7: 66,
+                           8: 84, 9: 84}.items():
+            self.table.setColumnWidth(col, width)
+        hh.setSortIndicatorShown(True)
+        hh.setSortIndicator(2, Qt.AscendingOrder)  # by status: training, candidates, ...
+        self.table.setItemDelegateForColumn(5, MinutesBar(lambda: self._max_min))
+        self.table.itemSelectionChanged.connect(self._show_details)
+        tips = {3: "CSVs in the public dataset folder",
+                4: "Total reps in the public CSVs ('+?' = some files have no rep count)",
+                5: "Minutes of labelled data: public (blue) and our trimmed CSVs (orange)",
+                6: "Raw SensorLogger recordings, matched by folder name",
+                7: "Our trimmed CSVs (output_dir)",
+                8: "Files in train/: from the public dataset / from our data",
+                9: "Files in test/: from the public dataset / from our data"}
+        for col, tip in tips.items():
+            self.table.horizontalHeaderItem(col).setToolTip(tip)
+        main.lay.addWidget(self.table, 1)
+        legend = QHBoxLayout()
+        for text, col in (("■ public", SERIES[0]), ("■ ours", SERIES[1])):
+            lab = label(text, "faint")
+            lab.setStyleSheet(f"color: {col};")
+            legend.addWidget(lab)
+        legend.addSpacing(8)
+        legend.addWidget(ElidedLabel(
+            "Status: training = already in train/  ·  candidate = public data exists, not "
+            "trained on yet  ·  ours only = no public data  ·  click a column to sort",
+            "faint", mode=Qt.ElideRight), 1)
+        main.lay.addLayout(legend)
+        split.addWidget(main)
+
+        side = Panel()
+        side.setMinimumWidth(280)
+        side.lay.addWidget(section("Details"))
+        self.details = label("Select an exercise to see its details.", "muted", wrap=True)
+        self.details.setTextFormat(Qt.RichText)
+        self.details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.details.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.details)
+        side.lay.addWidget(scroll, 1)
+        split.addWidget(side)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 0)
+        split.setSizes([1200, 280])
+
+    def ensure_loaded(self) -> None:
+        self.reload()  # ~0.3 s the first time (counts rows), then cached
+
+    def reload(self) -> None:
+        w = self.win
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.rows = tc.exercise_coverage(w.cfg, w.exercises, w.recordings)
+        finally:
+            QApplication.restoreOverrideCursor()
+        cfg = w.cfg
+        paths = [("public", tc.public_dir(cfg)),
+                 ("our recordings", tc.resolve_path(cfg["raw_data_dir"])),
+                 ("our CSVs", tc.resolve_path(cfg["output_dir"])),
+                 ("train", tc.split_dir(cfg, "train")), ("test", tc.split_dir(cfg, "test"))]
+        self.sources.setText("  ·  ".join(
+            f"{name}: <code>{html.escape(tc.to_config_path(p))}/</code>"
+            + ("" if p.is_dir() else f" <span style='color:{WARN}'>(missing)</span>")
+            for name, p in paths))
+        self._max_min = max([max(c.public_seconds, c.our_seconds) / 60 for c in self.rows]
+                            + [1.0])
+        selected = self._selected_code()
+        sort_col = self.table.horizontalHeader().sortIndicatorSection()
+        sort_order = self.table.horizontalHeader().sortIndicatorOrder()
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(self.rows))
+        for r, c in enumerate(self.rows):
+            self._fill_row(r, c)
+        self.table.setSortingEnabled(True)
+        if 0 <= sort_col < len(self.COLS):
+            self.table.sortItems(sort_col, sort_order)
+        self._apply_filters()
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).data(Qt.UserRole) == selected:
+                self.table.selectRow(r)
+                break
+        self._show_details()
+
+    @staticmethod
+    def _reps(total: float, unknown: int, files: int) -> str:
+        if not files:
+            return "–"
+        if unknown and not total:
+            return "?"
+        return f"{total:g}" + ("+?" if unknown else "")
+
+    def _fill_row(self, r: int, c: tc.Coverage) -> None:
+        order = {"training": 0, "candidate": 1, "ours only": 2, "no data": 3, "unlabelled": 4}
+        name = c.name or ("(couldn't guess exercise)" if c.code == tc.UNRECOGNISED
+                          else "not in exercises.json")
+        cells = [
+            (c.code, c.code),
+            (name, name.lower()),
+            (c.status, order[c.status]),
+            (str(c.public_files) if c.public_files else "–", c.public_files),
+            (self._reps(c.public_reps, c.public_unknown_reps, c.public_files), c.public_reps),
+            ("", (c.public_seconds + c.our_seconds) / 60),
+            (str(len(c.our_recordings)) if c.our_recordings else "–", len(c.our_recordings)),
+            (str(c.our_trimmed) if c.our_trimmed else "–", c.our_trimmed),
+            (f"{c.train_public} / {c.train_ours}" if c.in_train else "–", c.in_train),
+            (f"{c.test_public} / {c.test_ours}" if c.in_test else "–", c.in_test),
+        ]
+        for col, (text, key) in enumerate(cells):
+            it = SortItem(text)
+            it.setData(Qt.UserRole + 1, key)
+            if col >= 3:
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if text == "–":
+                it.setForeground(QColor(TEXT_3))
+            self.table.setItem(r, col, it)
+        code_item = self.table.item(r, 0)
+        code_item.setData(Qt.UserRole, c.code)
+        bold = code_item.font()
+        bold.setBold(True)
+        code_item.setFont(bold)
+        if not c.name:
+            self.table.item(r, 1).setForeground(QColor(TEXT_3))
+        self.table.item(r, 2).setForeground(QColor(self.STATUS_COL[c.status]))
+        self.table.item(r, 5).setData(Qt.UserRole, (c.public_seconds / 60, c.our_seconds / 60))
+        self.table.item(r, 5).setToolTip(f"Public: {c.public_seconds / 60:.1f} min\n"
+                                         f"Ours: {c.our_seconds / 60:.1f} min")
+
+    def _set_filter(self, key: str) -> None:
+        self.status_filter = key
+        self._apply_filters()
+
+    def _apply_filters(self) -> None:
+        text = self.search.text().strip().lower()
+        by_code = {c.code: c for c in self.rows}
+        shown = 0
+        for r in range(self.table.rowCount()):
+            c = by_code.get(self.table.item(r, 0).data(Qt.UserRole))
+            hide = (c is None
+                    or (self.status_filter != "all" and c.status != self.status_filter)
+                    or (self.known_only.isChecked() and not c.name)
+                    or (bool(text) and text not in f"{c.code} {c.name}".lower()))
+            self.table.setRowHidden(r, hide)
+            shown += not hide
+        n = len(self.rows)
+        self.count.setText(f"{shown} of {n} exercises" if shown != n else f"{n} exercises")
+
+    def _selected_code(self) -> Optional[str]:
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        if not rows:
+            return None
+        return self.table.item(rows[0].row(), 0).data(Qt.UserRole)
+
+    def _show_details(self) -> None:
+        code = self._selected_code()
+        c = next((c for c in self.rows if c.code == code), None)
+        if c is None:
+            self.details.setText("Select an exercise to see its details.")
+            return
+        esc = html.escape
+        dim = f"<span style='color:{TEXT_3}'>"
+        title = ("Unlabelled recordings" if c.code == tc.UNRECOGNISED
+                 else c.name or c.code)
+        out = [f"<b style='font-size:15px'>{esc(title)}</b><br>"
+               f"{dim}{esc(c.code)}"
+               + (f" · activityEncoded {c.encoded}" if c.encoded is not None else "")
+               + "</span><br>"
+               f"<span style='color:{self.STATUS_COL[c.status]}'>{esc(c.status)}</span>"]
+
+        def block(title: str, lines: List[str]) -> None:
+            out.append(f"<br><br>{dim}{title.upper()}</span><br>" + "<br>".join(lines))
+
+        block("Public dataset", [
+            f"{c.public_files} files · {self._reps(c.public_reps, c.public_unknown_reps, c.public_files)} reps"
+            f" · {c.public_seconds / 60:.1f} min"] if c.public_files else ["none"])
+        ours = []
+        if c.our_trimmed:
+            ours.append(f"{c.our_trimmed} trimmed CSVs · "
+                        f"{self._reps(c.our_reps, c.our_unknown_reps, c.our_trimmed)} reps · "
+                        f"{c.our_seconds / 60:.1f} min")
+        if c.our_recordings:
+            who = ", ".join(f"{k} ×{n}" for k, n in sorted(c.recorded_by.items(),
+                                                           key=lambda kv: -kv[1]))
+            ours.append(f"{len(c.our_recordings)} raw recordings (by {esc(who)}):")
+            ours += [f"&nbsp;&nbsp;• <code>{esc(n)}</code>" for n in c.our_recordings]
+        block("Our data", ours or ["none"])
+        block("In the split", [f"train: {c.train_public} public + {c.train_ours} ours",
+                               f"test: {c.test_public} public + {c.test_ours} ours"])
+
+        tips = []
+        if c.code == tc.UNRECOGNISED:
+            tips.append("These recordings' folder names don't match any code or alias. Add the "
+                        "token (e.g. DEAD) to an exercise's <code>aliases</code> in "
+                        "aux_tooling/exercises.json, then Reload list on the Trim tab.")
+        elif not c.name:
+            enc = c.encoded if c.encoded is not None else "?"
+            tips.append("Not in exercises.json, so it can't be picked when trimming our "
+                        "recordings. To add it, put this in aux_tooling/exercises.json "
+                        "(fill in the name):<br><code>{\"name\": \"…\", \"code\": "
+                        f"\"{esc(c.code)}\", \"encoded\": {enc}, \"aliases\": []}}</code>")
+        if c.status == "candidate":
+            tips.append(f"To train on it, add its public CSVs from "
+                        f"<code>{esc(tc.to_config_path(tc.public_dir(self.win.cfg)))}/</code> "
+                        "(and our trimmed ones) to train/ and test/ in the Train/test split "
+                        "tab or Finder.")
+        if c.public_files and c.in_train and not c.in_test:
+            tips.append("In train but not in test, so it isn't being evaluated.")
+        if c.in_test and not c.in_train:
+            tips.append("In test but not in train: the models can't learn it.")
+        if tips:
+            block("Notes", tips)
+        self.details.setText("".join(out))
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -1773,6 +2154,9 @@ class MainWindow(QMainWindow):
         self.split_tab = SplitTab(self)
         self.split_tab.setObjectName("root")
         self.tabs.addTab(self.split_tab, "Train/test split")
+        self.coverage_tab = CoverageTab(self)
+        self.coverage_tab.setObjectName("root")
+        self.tabs.addTab(self.coverage_tab, "Exercise coverage")
         # Re-read a tab's folders whenever it's opened (picks up newly saved files).
         self.tabs.currentChanged.connect(
             lambda i: getattr(self.tabs.widget(i), "ensure_loaded", lambda: None)())
@@ -2663,6 +3047,10 @@ def unhide_qt_plugins() -> Optional[str]:
 
 
 def main() -> int:
+    if "--coverage" in sys.argv[1:]:  # print the Exercise coverage table and exit (no GUI)
+        cfg = tc.load_config()
+        print(tc.coverage_table(tc.exercise_coverage(cfg, tc.load_exercises(cfg))))
+        return 0
     problem = unhide_qt_plugins()
     if problem:
         print(problem, file=sys.stderr)

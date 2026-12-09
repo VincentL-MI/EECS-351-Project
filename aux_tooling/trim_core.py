@@ -33,6 +33,7 @@ DEFAULT_CONFIG = {
     "test_dir": "test",
     "phone_mode": False,
     "phone_output_dir": "data_formatted_phone",
+    "public_data_dir": "data_raw_public",
 }
 
 # Column layout of the dataset CSVs (train/, test/). Exports follow it exactly.
@@ -1002,14 +1003,15 @@ def trimmed_origins(files: List[Path], recordings: List[Recording],
 
 # ------------------------------------------------------------ train/test split (bins)
 # The bins are the dataset folders the models read (train_dir / test_dir, i.e. train/ and
-# test/). The pool is our trimmed CSVs (output_dir), a staging area: files are copied from
-# it into a bin.
+# test/). The pool is our trimmed CSVs (output_dir, a staging area) plus the public dataset
+# (public_data_dir): files are copied from it into a bin, so the pool is never changed.
 @dataclass
 class PoolFile:
     """A labelled CSV in the pool or a bin, with what's needed to sort it: exercise, who
     recorded it and when."""
     path: Path                    # where the file is (pool folder, or a bin)
-    source: str                   # "trimmed" (has a copy in output_dir) or "dataset" (only in a bin)
+    source: str                   # "trimmed" (has a copy in output_dir), "public" (a copy in
+                                  # public_data_dir) or "dataset" (only in a bin)
     info: PublicFile
     who: str                      # recorder initials ("MM") or "?"
     when: Optional[datetime]      # when the recording was made
@@ -1036,9 +1038,13 @@ def _with_origins(files: List[PublicFile], source: str, recordings: List[Recordi
 def pool_files(cfg: dict, recordings: List[Recording],
                spans: Dict[str, Tuple[datetime, datetime]],
                exercises: List[Exercise]) -> List[PoolFile]:
-    """Every CSV that can be put in a bin: our trimmed CSVs (output_dir). Only reads."""
-    return _with_origins(list_public(resolve_path(cfg["output_dir"])), "trimmed",
+    """Every CSV that can be put in a bin: our trimmed CSVs (output_dir) and the public
+    dataset (public_data_dir). Only reads."""
+    ours = _with_origins(list_public(resolve_path(cfg["output_dir"])), "trimmed",
                          recordings, spans, exercises, cfg)
+    public = [PoolFile(f.path, "public", f, "Public", f.recorded)
+              for f in list_public(public_dir(cfg))]
+    return ours + public
 
 
 def bin_files(bin_dir: Path, pool: List[PoolFile], recordings: List[Recording],
@@ -1104,3 +1110,177 @@ def remove_from_bin(paths: List[Path], bin_dirs: List[Path],
         except OSError as e:
             problems.append(f"{p.name}: {e}")
     return removed, problems
+
+
+# ------------------------------------------------------------ exercise coverage
+# How much data there is per exercise: in the public dataset (public_data_dir) vs what we
+# recorded ourselves (raw recordings + trimmed CSVs), and how much of each is in the
+# train/test folders. Used to decide which exercises are worth adding to training.
+@dataclass
+class Coverage:
+    code: str                          # canonical code (exercises.json code when known)
+    name: str = ""                     # "" when the code isn't in exercises.json
+    encoded: Optional[int] = None
+    public_files: int = 0
+    public_reps: float = 0.0           # sum of the known rep counts
+    public_unknown_reps: int = 0       # public files whose rep count is blank
+    public_seconds: float = 0.0
+    our_recordings: List[str] = field(default_factory=list)  # raw recording folder names
+    our_trimmed: int = 0
+    our_reps: float = 0.0
+    our_unknown_reps: int = 0
+    our_seconds: float = 0.0
+    recorded_by: Dict[str, int] = field(default_factory=dict)  # initials -> raw recordings
+    train_public: int = 0
+    train_ours: int = 0
+    test_public: int = 0
+    test_ours: int = 0
+
+    @property
+    def in_train(self) -> int:
+        return self.train_public + self.train_ours
+
+    @property
+    def in_test(self) -> int:
+        return self.test_public + self.test_ours
+
+    @property
+    def status(self) -> str:
+        """training: already in train/; candidate: has public data but isn't trained on;
+        ours only: only our own data, not trained on; no data: listed but nothing recorded;
+        unlabelled: the raw recordings whose exercise couldn't be guessed."""
+        if self.code == UNRECOGNISED:
+            return "unlabelled"
+        if self.in_train:
+            return "training"
+        if self.public_files:
+            return "candidate"
+        if self.our_recordings or self.our_trimmed:
+            return "ours only"
+        return "no data"
+
+
+UNRECOGNISED = "?"  # Coverage.code for raw recordings whose exercise can't be guessed
+
+# path -> (mtime_ns, size, rows): counting rows reads the whole file, so remember it
+_ROWS_CACHE: Dict[str, Tuple[int, int, int]] = {}
+
+
+def data_rows(path: Path) -> int:
+    """Number of data rows in a CSV (lines minus the header), cached by mtime/size."""
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    hit = _ROWS_CACHE.get(str(path))
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    lines, last = 0, b"\n"
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            lines += chunk.count(b"\n")
+            last = chunk[-1:]
+    lines += last != b"\n"  # last line without a trailing newline
+    rows = max(lines - 1, 0)
+    _ROWS_CACHE[str(path)] = (st.st_mtime_ns, st.st_size, rows)
+    return rows
+
+
+def public_dir(cfg: dict) -> Path:
+    return resolve_path(cfg.get("public_data_dir") or DEFAULT_CONFIG["public_data_dir"])
+
+
+def exercise_coverage(cfg: dict, exercises: List[Exercise],
+                      recordings: Optional[List[Recording]] = None) -> List[Coverage]:
+    """One Coverage per exercise that appears anywhere: exercises.json, the public dataset,
+    our raw recordings, our trimmed CSVs, train/ or test/. Codes are matched through
+    exercises.json aliases (so public NGCR counts as NCCR). A train/test file counts as
+    public when a file with the same name is in public_data_dir. Only reads."""
+    canon: Dict[str, Exercise] = {}
+    for ex in exercises:
+        for token in [ex.code, *ex.aliases]:
+            canon[token.upper()] = ex
+    rows: Dict[str, Coverage] = {}
+
+    def entry(code: str) -> Coverage:
+        ex = canon.get(code.upper())
+        key = ex.code if ex else code.upper()
+        if key not in rows:
+            rows[key] = (Coverage(key, ex.name, ex.encoded) if ex else Coverage(key))
+        return rows[key]
+
+    for ex in exercises:
+        entry(ex.code)
+    hz = float(cfg.get("sample_rate_hz") or 100)
+
+    pub = public_dir(cfg)
+    public_names = set()
+    for f in list_public(pub):
+        public_names.add(f.path.name)
+        c = entry(f.activity)
+        if c.encoded is None and f.encoded is not None:
+            c.encoded = int(f.encoded)
+        c.public_files += 1
+        if f.reps is None:
+            c.public_unknown_reps += 1
+        else:
+            c.public_reps += f.reps
+        c.public_seconds += data_rows(f.path) / hz
+
+    for f in list_public(resolve_path(cfg["output_dir"])):
+        c = entry(f.activity)
+        c.our_trimmed += 1
+        if f.reps is None:
+            c.our_unknown_reps += 1
+        else:
+            c.our_reps += f.reps
+        c.our_seconds += data_rows(f.path) / hz
+
+    if recordings is None:
+        recordings = list_recordings(resolve_path(cfg["raw_data_dir"]))
+    for rec in recordings:
+        ex = rec.guess_labels(exercises).get("exercise")
+        c = entry(ex.code) if ex else entry(UNRECOGNISED)
+        c.our_recordings.append(rec.name)
+        who = recorder_of(rec)
+        if who.upper() in canon or not 1 <= len(who) <= 3:  # e.g. 'Walk-2026-...'
+            who = "?"
+        c.recorded_by[who] = c.recorded_by.get(who, 0) + 1
+
+    for which in ("train", "test"):
+        for f in list_public(split_dir(cfg, which)):
+            c = entry(f.activity)
+            src = "public" if f.path.name in public_names else "ours"
+            attr = f"{which}_{src}"
+            setattr(c, attr, getattr(c, attr) + 1)
+
+    order = {"training": 0, "candidate": 1, "ours only": 2, "no data": 3, "unlabelled": 4}
+    return sorted(rows.values(), key=lambda c: (order[c.status],
+                                                -c.public_files, c.code))
+
+
+def coverage_table(rows: List[Coverage]) -> str:
+    """Plain-text version of the coverage table (for the terminal)."""
+    head = ["Code", "Exercise", "Status", "Pub files", "Pub reps", "Pub min",
+            "Our recs", "Our CSVs", "Our min", "Train p/o", "Test p/o"]
+    body = []
+    for c in rows:
+        reps = f"{c.public_reps:g}" + ("+?" if c.public_unknown_reps else "")
+        body.append([
+            c.code, c.name or ("(unrecognised recordings)" if c.code == UNRECOGNISED
+                               else "— not in exercises.json"),
+            c.status, str(c.public_files), reps if c.public_files else "0",
+            f"{c.public_seconds / 60:.1f}", str(len(c.our_recordings)), str(c.our_trimmed),
+            f"{c.our_seconds / 60:.1f}", f"{c.train_public}/{c.train_ours}",
+            f"{c.test_public}/{c.test_ours}"])
+    widths = [max(len(r[i]) for r in [head, *body]) for i in range(len(head))]
+    fmt = lambda r: "  ".join(v.ljust(w) if i < 3 else v.rjust(w)  # noqa: E731
+                              for i, (v, w) in enumerate(zip(r, widths)))
+    lines = [fmt(head), "  ".join("-" * w for w in widths), *map(fmt, body)]
+    unrec = next((c for c in rows if c.code == UNRECOGNISED), None)
+    if unrec:
+        lines += ["", "Recordings whose exercise couldn't be guessed from the folder name "
+                      "(add an alias in exercises.json):",
+                  *("  " + n for n in unrec.our_recordings)]
+    lines += ["", "p/o = public / ours.  Pub reps '+?' = some files have no rep count."]
+    return "\n".join(lines)

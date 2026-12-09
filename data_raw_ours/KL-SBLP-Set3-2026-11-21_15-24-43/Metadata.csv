@@ -1,2 +1,0 @@
-version,device name,recording epoch time,recording time,recording timezone,platform,appVersion,device id,sensors,sampleRateMs,standardisation,platform version
-3,iPhone 13 Pro Max,1795274683727,2026-11-21_15-24-43,America/Detroit,ios,1.69,9fdf3f3b-7079-4b77-b9cb-6ef1fc6a721c,Magnetometer|Wrist Motion|Annotation|MagnetometerUncalibrated,10|10||10,false,27.0.1

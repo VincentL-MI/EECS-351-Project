@@ -1,5 +1,4 @@
 {
-  "_help": "Config for data_handler.py. Relative paths are resolved from the repository root. filename_template fields: {date} DDMMYY of the recording, {code} exercise shortcode, {weight} -> '_W<kg>' or '' if blank, {set} -> '_S<n>' or '' if blank, {reps} -> the rep count or unknown_reps_token, {start} segment start time YYYY-MM-DD_HH-MM-SS, {recording} recording folder name. public_data_dir: folder shown (read-only) in the Public data tab. manual_train_dir / manual_test_dir: the bins the Train/test split tab copies CSVs into. phone_mode: true exports the wrist-worn phone's Gyroscope/Gravity/Accelerometer/Orientation merged into the wristMotion_* columns (same units as the watch) instead of the watch's WristMotion (toggled by the Source switch in the app). phone_output_dir: where phone-mode CSVs are saved.",
   "raw_data_dir": "data_raw_ours",
   "output_dir": "data_formatted",
   "exercises_file": "aux_tooling/exercises.json",
@@ -12,5 +11,6 @@
   "manual_train_dir": "manual_train",
   "manual_test_dir": "manual_test",
   "phone_mode": false,
-  "phone_output_dir": "data_formatted_phone"
+  "phone_output_dir": "data_formatted_phone",
+  "_help": "Config for data_handler.py. Relative paths are resolved from the repository root. filename_template fields: {date} DDMMYY of the recording, {code} exercise shortcode, {weight} -> '_W<kg>' or '' if blank, {set} -> '_S<n>' or '' if blank, {reps} -> the rep count or unknown_reps_token, {start} segment start time YYYY-MM-DD_HH-MM-SS, {recording} recording folder name. public_data_dir: folder shown (read-only) in the Public data tab. manual_train_dir / manual_test_dir: the bins the Train/test split tab copies CSVs into. phone_mode: true exports the wrist-worn phone's Gyroscope/Gravity/Accelerometer/Orientation merged into the wristMotion_* columns (same units as the watch) instead of the watch's WristMotion (toggled by the Source switch in the app). phone_output_dir: where phone-mode CSVs are saved."
 }

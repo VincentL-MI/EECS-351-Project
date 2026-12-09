@@ -1,2 +1,0 @@
-version,device name,recording epoch time,recording time,recording timezone,platform,appVersion,device id,sensors,sampleRateMs,standardisation,platform version
-3,iPhone 18 Pro,1794834805098,2026-11-16_13-13-25,America/New_York,ios,1.69,bfbc1a6d-90ad-4718-a0ca-1a98755de804,Accelerometer|Gravity|Gyroscope|Orientation|Heart Rate|Wrist Motion|Watch Magnetometer|Annotation|GyroscopeUncalibrated|AccelerometerUncalibrated,10|10|10|10|10|10|10||10|10,false,27.2.1

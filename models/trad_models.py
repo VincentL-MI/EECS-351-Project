@@ -208,7 +208,7 @@ def main() -> int:
     global w_s, ov
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     root = Path(__file__).resolve().parent.parent
-    j_cfg = json.loads((root / "configs" / "data_split_manual.json").read_text())
+    j_cfg = json.loads((root / "configs" / "data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")

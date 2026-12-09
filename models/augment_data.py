@@ -14,8 +14,8 @@ from scipy.spatial.transform import Rotation
 
 # JSON config file path
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = ROOT / "cnn-configs" / "data_split.json"
-OUTPUT_DIR = ROOT / "test-"
+CONFIG_PATH = ROOT / "cnn-splits" / "data_split.json"
+OUTPUT_DIR = ROOT / "data_augmented"
 
 # data augmentation settings
 FS = 100 # sampling frequency

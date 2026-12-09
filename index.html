@@ -413,8 +413,8 @@
   .wc-drop { border: 2px dashed #9ca3af; border-radius: 12px; padding: 28px; text-align: center; cursor: pointer; background: #f9fafb; transition: 0.2s; }
   .wc-drop:hover { border-color: #2563eb; background: #eff6ff; }
   .wc-controls { display: flex; flex-wrap: wrap; gap: 16px 20px; align-items: center; margin: 14px 0; font-size: 14px; }
-  .wc-controls input[type="number"], .wc-controls select { padding: 4px 6px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; background: #fff; }
-  .wc-controls input[type="number"] { width: 56px; }
+  .wc-controls input[type="number"] { width: 56px; padding: 4px 6px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  .wc-controls select { padding: 4px 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; background: #fff; }
   #wc-status { margin: 10px 0; font-weight: 500; color: #374151; }
   .wc-warn { background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 10px; }
   .wc-seg { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; margin-bottom: 8px; border-radius: 8px; border-left: 5px solid #2563eb; background: #f3f4f6; }
@@ -456,22 +456,12 @@
 
 <script>
 (function() {
-  const BASE_URL = "https://raw.githubusercontent.com/vincentl-mi/EECS-351-Project/main";
-
-  const MODEL_CONFIGS = {
-    cnn: {
-      name: "1D CNN",
-      modelUrl: BASE_URL + "/workout_cnn.onnx",
-      dataUrl: BASE_URL + "/workout_cnn.onnx.data",
-      metaUrl: BASE_URL + "/cnn_meta.json"
-    },
-    knn: {
-      name: "KNN",
-      modelUrl: BASE_URL + "/workout_knn.onnx",
-      dataUrl: null,
-      metaUrl: BASE_URL + "/knn_meta.json"
-    }
-  };
+  const BASE_URL      = "https://raw.githubusercontent.com/vincentl-mi/EECS-351-Project/main";
+  const MODEL_URL     = BASE_URL + "/workout_cnn.onnx";
+  const DATA_URL      = BASE_URL + "/workout_cnn.onnx.data";
+  const META_URL      = BASE_URL + "/cnn_meta.json";
+  const KNN_MODEL_URL = BASE_URL + "/workout_knn.onnx";
+  const KNN_META_URL  = BASE_URL + "/knn_meta.json";
 
   const LABELS = {
     "APULL":  "Pull Up",
@@ -497,39 +487,37 @@
   const MAX_GAP_S = 0.1;
   const SPIKE_G = 3.0;
 
-  const models = { cnn: null, knn: null };
-  let lastZip = null;
-  let lastFormatted = null;     // Cached 100 Hz channels for live trim/model updates
+  let session, meta;
+  let knnSession = null, knnMeta = null;
+  let lastFormatted = null;     // Cached 100 Hz channels for live trim updates
   let lastWindowResults = null; // Cached probabilities for live threshold updates
 
-  async function loadSingleModel(key) {
-    const cfg = MODEL_CONFIGS[key];
-    const metaRes = await fetch(cfg.metaUrl);
-    if (!metaRes.ok) throw new Error("Could not fetch " + cfg.metaUrl + " (" + metaRes.status + ")");
-    const meta = await metaRes.json();
-
-    const opts = cfg.dataUrl
-      ? { externalData: [{ path: "workout_cnn.onnx.data", data: cfg.dataUrl }] }
-      : {};
-    const session = await ort.InferenceSession.create(cfg.modelUrl, opts);
-    models[key] = { session: session, meta: meta };
-  }
-
   async function init() {
-    ort.env.wasm.numThreads = 1;
-    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/";
+    try {
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/";
 
-    const results = await Promise.allSettled([loadSingleModel("cnn"), loadSingleModel("knn")]);
-    const loaded = [];
-    if (results[0].status === "fulfilled") loaded.push("1D CNN");
-    if (results[1].status === "fulfilled") loaded.push("KNN");
+      const metaRes = await fetch(META_URL);
+      if (!metaRes.ok) throw new Error("Could not fetch cnn_meta.json (" + metaRes.status + ")");
+      meta = await metaRes.json();
+      session = await ort.InferenceSession.create(MODEL_URL, {
+        externalData: [{ path: "workout_cnn.onnx.data", data: DATA_URL }]
+      });
 
-    if (loaded.length > 0) {
-      document.getElementById("wc-status").textContent =
-        "Ready (" + loaded.join(" & ") + " loaded). Upload a Sensor Logger .zip file.";
-    } else {
-      document.getElementById("wc-status").textContent =
-        "Failed to load models: " + results[0].reason.message;
+      // Load KNN model alongside CNN (non-blocking if not uploaded yet)
+      try {
+        const knnMetaRes = await fetch(KNN_META_URL);
+        if (knnMetaRes.ok) {
+          knnMeta = await knnMetaRes.json();
+          knnSession = await ort.InferenceSession.create(KNN_MODEL_URL);
+        }
+      } catch (_) {}
+
+      document.getElementById("wc-status").textContent = knnSession
+        ? "Ready (1D CNN & KNN loaded). Upload a Sensor Logger .zip file."
+        : "Ready (1D CNN loaded). Upload a Sensor Logger .zip file.";
+    } catch (e) {
+      document.getElementById("wc-status").textContent = "Failed to load model: " + e.message;
     }
   }
   init();
@@ -539,9 +527,9 @@
   const trimStartInput = document.getElementById("wc-trim-start");
   const trimEndInput = document.getElementById("wc-trim-end");
 
-  function getActiveModel() {
-    return models[modelSelect.value];
-  }
+  modelSelect.addEventListener("change", function() {
+    if (lastFormatted) runInference();
+  });
 
   function onThreshMove() {
     document.getElementById("wc-tval").textContent = Number(threshSlider.value).toFixed(2);
@@ -550,21 +538,13 @@
   threshSlider.addEventListener("input", onThreshMove);
   threshSlider.addEventListener("change", onThreshMove);
 
-  async function onModelOrTrimChange() {
-    if (!lastZip) return;
-    if (!getActiveModel()) {
-      document.getElementById("wc-status").textContent =
-        MODEL_CONFIGS[modelSelect.value].name + " model is not loaded.";
-      return;
-    }
-    lastFormatted = await formatWristMotion(lastZip, getActiveModel().meta);
-    await runInference();
+  function onTrimChange() {
+    if (lastFormatted) runInference();
   }
-  modelSelect.addEventListener("change", onModelOrTrimChange);
-  trimStartInput.addEventListener("input", function() { if (lastFormatted) runInference(); });
-  trimStartInput.addEventListener("change", function() { if (lastFormatted) runInference(); });
-  trimEndInput.addEventListener("input", function() { if (lastFormatted) runInference(); });
-  trimEndInput.addEventListener("change", function() { if (lastFormatted) runInference(); });
+  trimStartInput.addEventListener("input", onTrimChange);
+  trimStartInput.addEventListener("change", onTrimChange);
+  trimEndInput.addEventListener("input", onTrimChange);
+  trimEndInput.addEventListener("change", onTrimChange);
 
   const dz = document.getElementById("wc-dropzone");
   dz.addEventListener("dragover", function(e) { e.preventDefault(); });
@@ -602,7 +582,7 @@
     return out;
   }
 
-  async function formatWristMotion(zip, meta) {
+  async function formatWristMotion(zip) {
     const wristEntry = Object.keys(zip.files).find(function(k) {
       return !k.startsWith("__MACOSX") && k.toLowerCase().endsWith("wristmotion.csv");
     });
@@ -682,7 +662,7 @@
     const status = document.getElementById("wc-status");
     const outDiv = document.getElementById("wc-results");
     outDiv.innerHTML = "";
-    const modelLabel = MODEL_CONFIGS[modelSelect.value].name;
+    const modelLabel = modelSelect.value === "knn" ? "KNN" : "1D CNN";
     const thresh = parseFloat(threshSlider.value);
     const trimStartSec = Math.max(0, parseFloat(trimStartInput.value) || 0);
     const trimEndSec = Math.max(0, parseFloat(trimEndInput.value) || 0);
@@ -737,6 +717,32 @@
     });
   }
 
+  async function runKnnInference(flatRawInput, validTimes, winSize) {
+    if (!knnSession || !knnMeta) {
+      throw new Error("KNN model (workout_knn.onnx) is not loaded yet.");
+    }
+    const inputName = knnSession.inputNames[0];
+    const tensor = new ort.Tensor("float32", flatRawInput, [validTimes.length, 9 * winSize]);
+    const res = await knnSession.run({ [inputName]: tensor });
+    const probName = knnSession.outputNames.find(function(n) { return n.toLowerCase().includes("prob"); }) || knnSession.outputNames[1];
+    const probData = res[probName].data;
+    const numClasses = knnMeta.classes.length;
+
+    const results = [];
+    for (let w = 0; w < validTimes.length; w++) {
+      const probs = Array.from(probData.slice(w * numClasses, (w + 1) * numClasses));
+      let bestIdx = 0;
+      for (let c = 1; c < numClasses; c++) if (probs[c] > probs[bestIdx]) bestIdx = c;
+      results.push({
+        start: validTimes[w].start,
+        end: validTimes[w].end,
+        topClass: knnMeta.classes[bestIdx],
+        conf: probs[bestIdx]
+      });
+    }
+    return results;
+  }
+
   async function runInference() {
     const status = document.getElementById("wc-status");
     const warnDiv = document.getElementById("wc-warnings");
@@ -745,17 +751,8 @@
     outDiv.innerHTML = "";
     lastWindowResults = null;
 
-    const activeKey = modelSelect.value;
-    const active = getActiveModel();
-    if (!active) {
-      status.textContent = MODEL_CONFIGS[activeKey].name + " model is not loaded.";
-      return;
-    }
-
-    const session = active.session;
-    const meta = active.meta;
-
     try {
+      const useKnn = modelSelect.value === "knn";
       const channels = lastFormatted.channels;
       const nGrid = lastFormatted.nGrid;
       const trimStartSec = Math.max(0, parseFloat(trimStartInput.value) || 0);
@@ -785,20 +782,19 @@
       const validInputs = [];
       const validTimes = [];
       let gapSkipped = 0;
-      const hasChannelScaler = Array.isArray(meta.mean) && Array.isArray(meta.std);
 
       for (let w = 0; w < candidateWins; w++) {
         const offsetStart = startSample + w * step;
         const winBuf = new Float32Array(9 * winSize);
         let hasGap = false;
         for (let c = 0; c < 9 && !hasGap; c++) {
-          const m = hasChannelScaler ? meta.mean[c] : 0;
-          const s = hasChannelScaler ? meta.std[c] : 1;
+          const m = meta.mean[c], s = meta.std[c];
           const chOffset = c * winSize;
           for (let t = 0; t < winSize; t++) {
             const v = channels[c][offsetStart + t];
             if (!Number.isFinite(v)) { hasGap = true; break; }
-            winBuf[chOffset + t] = (v - m) / s;
+            // KNN pipeline has StandardScaler inside ONNX; CNN scales with cnn_meta.json
+            winBuf[chOffset + t] = useKnn ? v : (v - m) / s;
           }
         }
         if (hasGap) {
@@ -820,40 +816,19 @@
       const flatInput = new Float32Array(validInputs.length * 9 * winSize);
       validInputs.forEach(function(buf, idx) { flatInput.set(buf, idx * 9 * winSize); });
 
-      status.textContent = "Running " + MODEL_CONFIGS[activeKey].name + " on " + validInputs.length + " valid windows...";
+      if (useKnn) {
+        status.textContent = "Running KNN on " + validInputs.length + " valid windows...";
+        lastWindowResults = await runKnnInference(flatInput, validTimes, winSize);
+      } else {
+        status.textContent = "Running 1D CNN on " + validInputs.length + " valid windows...";
+        const tensor = new ort.Tensor("float32", flatInput, [validInputs.length, 9, winSize]);
+        const res = await session.run({ sensor_window: tensor });
+        const logits = res.logits.data;
+        const numClasses = meta.classes.length;
 
-      const inputName = session.inputNames[0];
-      const tensorShape = activeKey === "knn"
-        ? [validInputs.length, 9 * winSize]
-        : [validInputs.length, 9, winSize];
-
-      const tensor = new ort.Tensor("float32", flatInput, tensorShape);
-      const feeds = {};
-      feeds[inputName] = tensor;
-      const res = await session.run(feeds);
-
-      const numClasses = meta.classes.length;
-      lastWindowResults = [];
-
-      if (activeKey === "cnn") {
-        const logits = res[session.outputNames[0]].data;
+        lastWindowResults = [];
         for (let w = 0; w < validInputs.length; w++) {
           const probs = softmax(Array.from(logits.slice(w * numClasses, (w + 1) * numClasses)));
-          let bestIdx = 0;
-          for (let c = 1; c < numClasses; c++) if (probs[c] > probs[bestIdx]) bestIdx = c;
-          lastWindowResults.push({
-            start: validTimes[w].start,
-            end: validTimes[w].end,
-            topClass: meta.classes[bestIdx],
-            conf: probs[bestIdx]
-          });
-        }
-      } else {
-        // skl2onnx KNN outputs: outputNames[0] = predicted labels, outputNames[1] = probabilities [N, numClasses]
-        const probOutputName = session.outputNames.length > 1 ? session.outputNames[1] : session.outputNames[0];
-        const probsData = res[probOutputName].data;
-        for (let w = 0; w < validInputs.length; w++) {
-          const probs = Array.from(probsData.slice(w * numClasses, (w + 1) * numClasses));
           let bestIdx = 0;
           for (let c = 1; c < numClasses; c++) if (probs[c] > probs[bestIdx]) bestIdx = c;
           lastWindowResults.push({
@@ -877,20 +852,18 @@
     const outDiv = document.getElementById("wc-results");
     warnDiv.innerHTML = "";
     outDiv.innerHTML = "";
-    lastZip = null;
     lastFormatted = null;
     lastWindowResults = null;
 
-    const active = getActiveModel();
-    if (!active) {
-      status.textContent = MODEL_CONFIGS[modelSelect.value].name + " model is still loading — wait a second and try again.";
+    if (!session) {
+      status.textContent = "Model is still loading — wait a second and try again.";
       return;
     }
     status.textContent = "Formatting WristMotion.csv onto 100 Hz grid...";
 
     try {
-      lastZip = await JSZip.loadAsync(file);
-      lastFormatted = await formatWristMotion(lastZip, active.meta);
+      const zip = await JSZip.loadAsync(file);
+      lastFormatted = await formatWristMotion(zip);
       await runInference();
     } catch (err) {
       status.textContent = "Error: " + err.message;

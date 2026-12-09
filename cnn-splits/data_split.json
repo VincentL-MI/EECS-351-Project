@@ -1,7 +1,7 @@
 {
     "_help": "Defines train/test split for the 1D CNN (models/cnn.py)",
     "models": ["tree", "knn", "bayes", "svm", "nn"],
-    "data_dirs": ["test", "train"],
+    "data_dirs": ["test", "train", "data_augmented"],
     "test_groups": ["test"],
     "classes": ["30DBP", "IDBC", "PULL", "WALK", "RUN"], 
     "window_size": 400,

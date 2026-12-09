@@ -7,7 +7,7 @@
   "max_gap_s": 0.1,
   "filename_template": "{date}_{code}{weight}{set}_R{reps}-{start}",
   "unknown_reps_token": "UNK",
-  "public_data_dir": "data_raw_public",
+  "public_data_dir": "data_augmented",
   "manual_train_dir": "manual_train",
   "manual_test_dir": "manual_test",
   "phone_mode": false,

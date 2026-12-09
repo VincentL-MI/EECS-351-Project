@@ -202,7 +202,8 @@ def main() -> int:
     np.random.seed(42)
 
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    j_cfg = json.loads(Path("/Users/katrinalin/umich/eecs351/EECS-351-Project/splits/data_split.json").read_text())
+    ROOT = Path(__file__).resolve().parent.parent #data_dirs are relative to the project root, not the cwd
+    j_cfg = json.loads((ROOT / "splits" / "data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")

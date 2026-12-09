@@ -20,7 +20,7 @@ test_files, train_files = [], []
 LABEL_ALIASES = {"APULL": "PULL"} #Treat APULL and PULL as one category 
 
 def file_label(file):
-    #File names look like 011224_APULL_W61_S1_... -> the 2nd token is the exercise
+    # File names look like 011224_APULL_W61_S1_... -> the 2nd token is the exercise
     tag = file.name.split("_")[1]
     return LABEL_ALIASES.get(tag, tag)
 
@@ -62,7 +62,8 @@ def extract(files, j_cfg):
         for i in range(0, len(data) - w_s + 1, step): # slide 4 second window (0-400, 200-600, 400-800..)
             windows.append(data[i:i + w_s].T) # slice (400 x 9)^T -> 9 x 400 chunk of data (channels, time_steps) for conv
             labels.append(file_label(f))
-            groups.append(f.name.split("_")[0])  # group by recording session/date
+            # groups.append(f.name.split("_")[0])  # group by recording session/date
+            groups.append(f.stem)  # group by recording file instead of date b/c running only has 3 dates
 
     return np.stack(windows), labels, groups # 3D array of shape (# windows, 9, 400)
 
@@ -75,7 +76,7 @@ class Conv1DNet(nn.Module):
             # output: (32, 200)
             nn.Conv1d(in_channels, 32, kernel_size=7, padding=3), # pad w 0s to get 4 seconds
             nn.BatchNorm1d(32), # normalizes the values to mean 0 and std 1
-            nn.ReLU(), # max(0, x) element-by-element
+            nn.ReLU(), # max(0, x) element-by-element keeping only useful signals active
             nn.MaxPool1d(2), # downsamples time axis 400 -> 200 (keeps the larger events (spikes))
 
             # Combines short movements into rep phases (pushing, lowering, etc.)
@@ -135,10 +136,18 @@ def train_eval_split(X_train, y_train, X_eval, num_classes, epochs=40, batch_siz
             loss.backward()
             optimizer.step()
 
+    # model.eval()
+    # with torch.no_grad():
+    #     logits = model(torch.tensor(X_eval_s, dtype=torch.float32).to(device))
+    #     return logits.argmax(dim=1).cpu().numpy()
+    
+    # test
     model.eval()
     with torch.no_grad():
         logits = model(torch.tensor(X_eval_s, dtype=torch.float32).to(device))
-        return logits.argmax(dim=1).cpu().numpy()
+        preds = logits.argmax(dim=1).cpu().numpy()
+
+    return preds, model, mean, std
 
 # Train on 4 folds, test on the 5th fold
 def train_test(j_cfg, stamp):
@@ -174,13 +183,24 @@ def train_test(j_cfg, stamp):
     cv = StratifiedGroupKFold(n_splits=5)
     cv_preds = np.zeros_like(y_train_idx)
     for tr_idx, val_idx in cv.split(X_train, y_train_idx, groups_train):
+        # cv_preds[val_idx] = train_eval_split(
+        #     X_train[tr_idx], y_train_idx[tr_idx], X_train[val_idx], len(classes)
+        # )
+        
+        # test (train_eval_split returns tuples (preds, model, mean, std) so we want preds)
         cv_preds[val_idx] = train_eval_split(
             X_train[tr_idx], y_train_idx[tr_idx], X_train[val_idx], len(classes)
-        )
+        )[0]
     cv_report = classification_report(Y_train, [classes[i] for i in cv_preds], zero_division=0)
 
     # trains final Conv1DNet on 100% of the 2024 training windows, predicts on the unseen 2026 test windows
-    test_preds_idx = train_eval_split(X_train, y_train_idx, X_test, len(classes))
+    # test_preds_idx = train_eval_split(X_train, y_train_idx, X_test, len(classes))
+    # y_pred = [classes[i] for i in test_preds_idx]
+    
+    # test
+    test_preds_idx, final_model, tr_mean, tr_std = train_eval_split(
+        X_train, y_train_idx, X_test, len(classes)
+    )
     y_pred = [classes[i] for i in test_preds_idx]
 
     with open(run_dir / "1D_CNN.txt", "w") as f:
@@ -195,6 +215,27 @@ def train_test(j_cfg, stamp):
     disp.figure_.tight_layout()
     disp.figure_.savefig(run_dir / "1D_CNN.png", dpi=150)
 
+    # Export ONNX model + scaler stats
+    cols = [c for c in j_cfg["train_cols"] if "quaternion" not in c]
+    meta = {
+        "mean": tr_mean.squeeze().tolist(),
+        "std": tr_std.squeeze().tolist(),
+        "classes": classes,
+        "channels": cols,
+    }
+    with open(run_dir / "cnn_meta.json", "w") as f:
+        json.dump(meta, f, indent=2)
+
+    final_model.to("cpu").eval()
+    torch.onnx.export(
+        final_model,
+        torch.randn(1, len(cols), 400),
+        run_dir / "workout_cnn.onnx",
+        input_names=["sensor_window"],
+        output_names=["logits"],
+        dynamic_axes={"sensor_window": {0: "batch_size"}, "logits": {0: "batch_size"}},
+        opset_version=17,
+    )
 
 def main() -> int:
     global w_s, ov

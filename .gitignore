@@ -17,3 +17,6 @@ cache/
 
 manual_train/
 manual_test/
+
+data_raw_ours/
+data_raw_public/

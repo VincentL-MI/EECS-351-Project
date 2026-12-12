@@ -244,7 +244,7 @@ def main() -> int:
 
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     ROOT = Path(__file__).resolve().parent.parent #data_dirs are relative to the project root, not the cwd
-    j_cfg = json.loads((ROOT / "cnn-splits" / "data_split.json").read_text())
+    j_cfg = json.loads((ROOT / "configs" / "cnn_data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")

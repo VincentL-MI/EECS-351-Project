@@ -139,67 +139,33 @@ def extract(files, t_cfg, j_cfg):
 
 def train_test(j_cfg, stamp):
     root = Path(__file__).resolve().parent.parent
-    t_cfg = tsfel.get_features_by_domain(json_path = root / "knn-configs" / "my_features.json")
+    t_cfg = tsfel.get_features_by_domain(json_path = root / "configs" / "knn_my_features.json")
 
-    # ======================================================================
-    # Written by Claude (AI) - purely for debugging/convenience purposes.
-    # Feature caching: "calculate_features": true in data_split.json
-    # recomputes features and overwrites the cache; false loads the cache.
-    # All outputs for this run go in results/<stamp>/ at the project root:
-    # features_summary.txt plus each model's confusion matrix png.
-    # The feature cache lives in cache/features_cache.pkl at the project root.
-    # ======================================================================
-    root = Path(__file__).resolve().parent.parent
-    run_dir = root / "results" / stamp
-    run_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Saving results to {run_dir}")
-    cache, skip = root / "cache" / "features_cache.pkl", {"_help", "models", "calculate_features"}
-    cache.parent.mkdir(exist_ok=True)
-    params = lambda c: {k: v for k, v in c.items() if k not in skip}
-    recalc = j_cfg.get("calculate_features", True) or not cache.exists()
-    if recalc:
-        X_train, Y_train, groups_train = extract(train_files, t_cfg, j_cfg)
-        X_test, Y_test, groups_test = extract(test_files, t_cfg, j_cfg)
-        pd.to_pickle((X_train, Y_train, groups_train, X_test, Y_test, groups_test, j_cfg), cache)
-    else:
-        X_train, Y_train, groups_train, X_test, Y_test, groups_test, c_cfg = pd.read_pickle(cache)
-        if params(c_cfg) != params(j_cfg):
-            print("WARNING: cached features were built with different data_split.json params - set calculate_features to true")
-    with open(run_dir / "features_summary.txt", "w") as f:
-        f.write(f"Features {'recalculated' if recalc else 'loaded from ' + str(cache)}\n\n")
-        f.write("data_split.json:\n" + json.dumps(j_cfg, indent=4) + "\n\n")
-        f.write(f"Train: {len(X_train)} windows | Test: {len(X_test)} windows | {X_train.shape[1]} features\n")
-        # Split the feature count by where it came from (see compute_correlations /
-        # compute_prominant_freq for the naming of the hand-computed ones).
-        cols = pd.Series(X_train.columns)
-        is_corr = cols.str.fullmatch(r"[A-Za-z]+?(xy|xz|yz)_corr")
-        is_freq = cols.str.contains(r"_freq\d+(_magnitude)?$")
-        f.write(f"  tsfel: {int((~is_corr & ~is_freq).sum())} | axis correlation: {int(is_corr.sum())}"
-                f" | dominant frequency: {int(is_freq.sum())}\n")
-        f.write(f"Train class counts: {pd.Series(Y_train).value_counts().to_dict()}\n")
-        f.write(f"Test class counts:  {pd.Series(Y_test).value_counts().to_dict()}\n\n")
-        f.write("Train feature stats (before clean_features):\n" + X_train.describe().T.to_string())
-    # ===================== End of Claude-written block =====================
+    results_directory = root / "results" / stamp
+    results_directory.mkdir(parents=True, exist_ok=True)
+
+    X_train, Y_train, groups_train = extract(train_files, t_cfg, j_cfg)
+    X_test, Y_test, groups_test = extract(test_files, t_cfg, j_cfg)
 
     m_s = (sorted(set(j_cfg.get("models", []))))
     for m in m_s:
         if(m == "tree"):
-            tree = Tree(X_train, Y_train, X_test, Y_test, run_dir)
+            tree = Tree(X_train, Y_train, X_test, Y_test, results_directory)
             tree.run(15)
         elif(m == "knn"):
-            knn = KNN(X_train, Y_train, X_test, Y_test, run_dir, groups_train)
+            knn = KNN(X_train, Y_train, X_test, Y_test, results_directory, groups_train)
             knn.run()
         elif(m == "bayes"):
-            bayes = Bayes(X_train, Y_train, X_test, Y_test, run_dir)
+            bayes = Bayes(X_train, Y_train, X_test, Y_test, results_directory)
             bayes.run()
         elif(m == "svm"):
-            svm = SVM(X_train, Y_train, X_test, Y_test, run_dir)
+            svm = SVM(X_train, Y_train, X_test, Y_test, results_directory)
             svm.run()
         elif(m == "nn"):
-            nn = NN(X_train, Y_train, X_test, Y_test, run_dir)
+            nn = NN(X_train, Y_train, X_test, Y_test, results_directory)
             nn.run()
         elif(m == "forest"):
-            forest = Forest(X_train, Y_train, X_test, Y_test, run_dir)
+            forest = Forest(X_train, Y_train, X_test, Y_test, results_directory)
             forest.run()
         else:
             print("Model not supported: " + m)
@@ -208,7 +174,7 @@ def main() -> int:
     global w_s, ov
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     root = Path(__file__).resolve().parent.parent
-    j_cfg = json.loads((root / "knn-configs" / "data_split.json").read_text())
+    j_cfg = json.loads((root / "configs" / "knn_data_split.json").read_text())
 
     w_s = j_cfg.get("window_size")
     ov = j_cfg.get("overlap")
